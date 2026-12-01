@@ -62,6 +62,25 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(len(recommend("进口香蕉", "", None, banana)), 3)
         self.assertEqual(recommend("牛腱", "", "50", [PriceRow("牛腩", "", "斤", D(50))]), [])
 
+    def test_meat_and_garlic_candidates_require_compatible_official_specs(self):
+        def row(name, spec, unit="元/500克"):
+            return PriceRow(name, spec, unit, D(10))
+
+        beef = row("鲜牛肉", "腱子肉")
+        garlic = row("蒜头", "干，新鲜一级")
+        peeled = row("蒜头", "去皮")
+        records = [
+            beef, row("鲜牛肉", "牛腩"), row("鲜牛肉", "牛里脊"),
+            row("鲜猪肉", "精瘦肉、后腿部位"), row("鲜牛肉", "腱子肉", "元/袋"),
+            garlic, peeled, row("蒜头", "剥皮"), row("大蒜", "新鲜一级"),
+            row("蒜头", "干，新鲜一级", "元/袋"),
+        ]
+        self.assertEqual(recommend("牛腱", "", None, records), [beef])
+        self.assertEqual(recommend("牛腱", "牛里脊", None, records), [])
+        self.assertEqual(recommend("精肉", "", None, records), [])
+        self.assertEqual(recommend("带皮蒜头", "", None, records), [garlic])
+        self.assertNotIn(garlic, recommend("剥皮蒜头", "", None, records))
+
 
 class ExportTests(unittest.TestCase):
     def setUp(self):
@@ -137,6 +156,23 @@ class ExportTests(unittest.TestCase):
             export_workbook(self.source, out, [row])
         with self.assertRaises(ValueError):
             export_workbook(self.source, self.source, [row], overwrite=True)
+
+    def test_legacy_total_compared_to_cents_but_limit_at_full_precision(self):
+        self.receipt.group = "学生"
+        book = load_workbook(self.source)
+        sheet = book["学生"]
+        out = self.root / "复核.xlsx"
+        sheet["K4"] = 96.18000000000002
+        book.save(self.source)
+        report = export_workbook(self.source, out, [self.row], dry_run=True)
+        self.assertEqual((report.skipped, len(report.conflicts)), (1, 0))
+        sheet["K4"] = 96.19
+        sheet["G4"] = 6.8795
+        book.save(self.source)
+        book.close()
+        report = export_workbook(self.source, out, [self.row], dry_run=True)
+        self.assertIn("合计 96.19 → 96.18", report.conflicts[0])
+        self.assertIn("价格上限 6.8795 → 6.8796", report.conflicts[0])
 
     def test_distinct_tickets_can_repeat_same_food_and_quantity(self):
         self.receipt.group = "学生"

@@ -170,12 +170,18 @@ def _unit(s):
 def recommend(name, spec, reference, bulletin_rows, unit="斤", *, reference_unit=None):
     """Return compatible candidates. The reviewer chooses the actual official record."""
     wanted = _food(name)
+    combined = (wanted + _food(spec)).replace("剥皮", "去皮")
     reference = number(reference)
     base_unit, factor = _unit(reference_unit or unit)
     comparable = reference / factor if reference is not None and reference > 0 else None
     matches = []
     for row in bulletin_rows:
-        canonical, description = _food(row.name), _food(row.name + row.spec)
+        canonical, grade = _food(row.name), _food(row.spec)
+        description = (canonical + grade).replace("剥皮", "去皮")
+        if canonical == "鲜牛肉" and grade == "腱子肉":
+            description += "牛腱"
+        if canonical == "蒜头" and grade in ("干", "干,新鲜一级"):
+            description += "带皮蒜头"
         row_unit, row_factor = _unit(row.unit)
         if row_unit != base_unit or not wanted or not canonical:
             continue
@@ -196,10 +202,10 @@ def recommend(name, spec, reference, bulletin_rows, unit="斤", *, reference_uni
             "洋鸡蛋",
             "牛腱",
             "牛腩",
+            "牛里脊",
             "活",
             "冷冻",
         )
-        combined = wanted + _food(spec)
         if any(q in combined and q not in description for q in qualifiers):
             continue
         if any(
@@ -207,6 +213,7 @@ def recommend(name, spec, reference, bulletin_rows, unit="斤", *, reference_uni
             for a, b in (
                 ("国产", "进口"),
                 ("去皮", "带皮"),
+                ("带皮", "去皮"),
                 ("洋鸡蛋", "草鸡蛋"),
                 ("鲜", "冷冻"),
                 ("冷冻", "活"),
@@ -447,7 +454,7 @@ def _differences(sheet, n, cached, rec):
     checks.append(("价格上限", _cap(sheet, n, cached), e.limit))
     total = _value(sheet.cell(n, 11), cached)
     if total is not None:
-        checks.append(("合计", total, e.total))
+        checks.append(("合计", _money(total), _money(e.total) if e.total is not None else None))
     def display(v):
         return "空/待核" if v is None else str(v)
 

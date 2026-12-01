@@ -94,16 +94,30 @@ def _source_url(soup, supplied):
     urls = []
     if supplied:
         urls.append(_official_url(supplied, article=True))
-    for tag in soup.find_all("link", rel="canonical"):
-        if tag.get("href", "").startswith(("https://", "http://")):
-            urls.append(_official_url(tag["href"], article=True))
-    for tag in soup.select("meta[property='og:url'], meta[name='ArticleUrl'], meta[name='ArticleURL']"):
-        if tag.get("content", "").startswith(("https://", "http://")):
-            urls.append(_official_url(tag["content"], article=True))
     for comment in soup.find_all(string=lambda s: isinstance(s, Comment)):
         match = re.search(r"saved from url=\(\d+\)(https?://[^\s<>]+)", comment, re.I)
         if match:
             urls.append(_official_url(match.group(1), article=True))
+    domains = soup.select("meta[name='SiteDomain' i]")
+    for tag in domains:
+        origin = urlsplit(tag.get("content", "").strip())
+        if (origin.scheme not in ("http", "https") or origin.netloc.lower() != "fgw.nantong.gov.cn"
+                or origin.path not in ("", "/") or origin.query or origin.fragment):
+            raise PriceError("网页标注的来源站点不是南通市发改委官网。")
+
+    refs = [tag.get("href", "") for tag in soup.select("link[rel~=canonical i]")]
+    refs += [tag.get("content", "") for tag in soup.select(
+        "meta[property='og:url' i], meta[name='ArticleUrl' i], meta[name='Url' i]")]
+    relative = []
+    for ref in refs:
+        ref = ref.strip()
+        if ref.startswith("/") and not ref.startswith("//"):
+            relative.append(ref)
+        else:
+            urls.append(_official_url(ref, article=True))
+    if domains or urls:
+        for path in relative:
+            urls.append(_official_url("https://fgw.nantong.gov.cn" + path, article=True))
     if not urls:
         raise PriceError("网页没有保存原文链接，请粘贴该期公示的官方文章网址后再导入。")
     if len({urlsplit(url).path for url in urls}) != 1:

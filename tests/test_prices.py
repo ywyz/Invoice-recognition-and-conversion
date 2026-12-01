@@ -72,6 +72,33 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(PriceError):
             parse_bulletin("<title>403</title>", LINKS[FRI])
 
+    def test_edge_html_only_site_metadata(self):
+        path = "/ntsfgw/zfspjg/content/sample-article.html"
+        url = "https://fgw.nantong.gov.cn" + path
+
+        def edge_html(domain, relative, extra=""):
+            meta = (f'<meta name="SiteDomain" content="{domain}">'
+                    f'<meta name="Url" content="{relative}">{extra}')
+            return bulletin(MON, saved=False).replace(b"</head>", meta.encode() + b"</head>")
+
+        site = "http://fgw.nantong.gov.cn/"
+        self.assertEqual(parse_bulletin(edge_html(site, path)).url, url)
+        for domain, ref, extra in [
+            ("https://other.invalid/", path, ""),
+            ("https://fgw.nantong.gov.cn/other/", path, ""),
+            (site, "//other.invalid" + path, ""),
+            (site, "/other/content/example.html", ""),
+            (site, "/ntsfgw/zfspjg/../zfspjg/content/sample-article.html", ""),
+            (site, path, '<link rel="canonical" href="/ntsfgw/zfspjg/content/other.html">'),
+        ]:
+            with self.subTest(domain=domain, ref=ref, extra=extra), self.assertRaises(PriceError):
+                parse_bulletin(edge_html(domain, ref, extra), url)
+        with self.assertRaises(PriceError):
+            parse_bulletin(edge_html(site, path), LINKS[FRI])
+        relative_only = bulletin(MON, saved=False).replace(b"</head>", f'<meta name="Url" content="{path}"></head>'.encode())
+        with self.assertRaises(PriceError):
+            parse_bulletin(relative_only)
+
 
 class CachedSelectionTests(unittest.TestCase):
     def setUp(self):

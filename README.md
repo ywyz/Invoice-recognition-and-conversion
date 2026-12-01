@@ -30,7 +30,7 @@ Windows 桌面工具，从送货单、销售单、出库单照片提取商品明
 
 ## 更新与构建
 
-应用启动时可检查 GitHub 稳定版，在“规则与更新”也可手动检查。新版安装包通过 [GitHub 加速器](https://github.ywyz.tech) 分段并行下载。安装前匹配 GitHub 给出的文件大小、SHA-256 和当前程序的 Windows 发布证书。用户确认后启动安装。
+应用启动时可检查 GitHub 稳定版，在“规则与更新”也可手动检查。新版安装包通过 [GitHub 加速器](https://github.ywyz.tech) 最多四路并行下载。安装前核对 GitHub 给出的文件大小、SHA-256、安装包产品版本和当前程序的 Windows 发布证书。用户确认后启动安装。
 
 源代码运行和测试使用 Python 3.12 x64。在项目目录的 PowerShell 中运行：
 
@@ -49,3 +49,16 @@ py -3.12 -m venv .venv
 ```
 
 构建脚本为主程序和安装包添加 SHA-256 Authenticode 签名和 RFC 3161 时间戳，验签后输出 `dist\InvoiceSetup.exe`。GitHub 稳定版使用与 `version.py` 一致的 `vX.Y.Z` 标签，每版附带同名安装包。
+
+后续发布可从该仓库的新克隆开始。版本修改和测试结果提交后，使用有发布权限的账户推送标签和已签名的安装包。以下示例从 `version.py` 读取版本号，发布说明保存为本机的 `release-notes.md`。
+
+```powershell
+$tag = "v" + (.\.venv\Scripts\python -c "from version import VERSION; print(VERSION)")
+git tag -a $tag -m $tag
+git push --atomic origin main $tag
+gh release create $tag dist/InvoiceSetup.exe --verify-tag --draft --title $tag --notes-file release-notes.md
+gh release view $tag --json assets
+Get-FileHash dist/InvoiceSetup.exe -Algorithm SHA256
+# 确认远端安装包摘要与本地一致后发布
+gh release edit $tag --draft=false --latest
+```
