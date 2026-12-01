@@ -117,10 +117,12 @@ VSVersionInfo(
     }
     Sign-ReleaseFile $appExe
     New-Item -ItemType Directory -Force $compilerOut | Out-Null
-    Invoke-Checked $Iscc @('/Q', "/DAppVersion=$version", "/DBundleDirectory=$appDir",
+    $compilerSigner = '/Srelease=$q{0}$q sign /sha1 {1} /fd SHA256 /tr $q{2}$q /td SHA256 $f' -f
+        $SignTool, $Thumbprint, $TimestampServer
+    Invoke-Checked $Iscc @('/Q', $compilerSigner, "/DAppVersion=$version", "/DBundleDirectory=$appDir",
         "/DOutputDirectory=$compilerOut", (Join-Path $PSScriptRoot 'installer.iss'))
     $installer = Join-Path $compilerOut 'InvoiceSetup.exe'
-    Sign-ReleaseFile $installer
+    Assert-Signed $installer
     New-Item -ItemType Directory -Force $delivery | Out-Null
     $final = Join-Path $delivery 'InvoiceSetup.exe'
     $pending = Join-Path $delivery ("InvoiceSetup-{0}.tmp" -f [guid]::NewGuid())

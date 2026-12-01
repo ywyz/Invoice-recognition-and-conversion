@@ -19,6 +19,9 @@ Compression=lzma2/fast
 SolidCompression=yes
 CloseApplications=yes
 RestartApplications=no
+; Sign temporary setup copies and the uninstaller along with the outer package.
+SignTool=release
+SignedUninstaller=yes
 
 [Files]
 Source: "{#BundleDirectory}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

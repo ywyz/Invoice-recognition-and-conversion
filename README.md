@@ -48,7 +48,7 @@ py -3.12 -m venv .venv
 .\packaging\build.ps1
 ```
 
-构建脚本为主程序和安装包添加 SHA-256 Authenticode 签名和 RFC 3161 时间戳，验签后输出 `dist\InvoiceSetup.exe`。GitHub 稳定版使用与 `version.py` 一致的 `vX.Y.Z` 标签，每版附带同名安装包。
+构建脚本使用 SHA-256 Authenticode 和 RFC 3161 时间戳签署应用主程序。Inno Setup 在编译阶段签署安装包、安装向导使用的临时程序与卸载程序，脚本验签后输出 `dist\InvoiceSetup.exe`。GitHub 稳定版使用与 `version.py` 一致的 `vX.Y.Z` 标签，每版附带同名安装包。
 
 后续发布可从该仓库的新克隆开始。版本修改和测试结果提交后，使用有发布权限的账户推送标签和已签名的安装包。以下示例从 `version.py` 读取版本号，发布说明保存为本机的 `release-notes.md`。
 
