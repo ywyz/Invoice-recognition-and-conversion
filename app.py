@@ -46,6 +46,7 @@ class App:
         self.home.mkdir(parents=True, exist_ok=True)
         self.settings_file = self.home / "settings.json"
         self.settings = read_settings(self.settings_file)
+        self.deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         self.store = PriceStore(self.home / "prices")
         self.by_delivery = {}
         self.active = None
@@ -257,12 +258,30 @@ class App:
         self.show_rules()
         self.rule_list.bind("<Double-1>", lambda _: self.change_rule())
         ttk.Button(self.config_tab, text="修改所选规则", command=self.change_rule).pack(anchor="w")
+        credentials = ttk.Frame(self.config_tab)
+        credentials.pack(fill="x", pady=(14, 0))
+        ttk.Button(credentials, text="设置 DeepSeek API Key", command=self.configure_deepseek).pack(side="left")
+        self.key_state = tk.StringVar(value=self.deepseek_key_state())
+        ttk.Label(credentials, textvariable=self.key_state).pack(side="left", padx=10)
         line = ttk.Frame(self.config_tab)
         line.pack(fill="x", pady=18)
         self.auto = tk.BooleanVar(value=self.settings.get("auto_update", True))
         ttk.Checkbutton(line, text="启动时检查更新", variable=self.auto, command=self.toggle_update).pack(side="left")
         ttk.Button(line, text="检查更新", command=self.manual_check).pack(side="left", padx=10)
         ttk.Label(line, text=f"当前版本 {VERSION}").pack(side="left")
+
+    def deepseek_key_state(self):
+        return "当前会话已配置密钥" if self.deepseek_key else "首次识别时可输入密钥"
+
+    def configure_deepseek(self):
+        value = simpledialog.askstring("DeepSeek API Key",
+            "输入 DeepSeek 开放平台 API Key，仅在本次运行中使用。留空可清除当前会话密钥。",
+            show="*", parent=self.root)
+        if value is None:
+            return False
+        self.deepseek_key = value.strip()
+        self.key_state.set(self.deepseek_key_state())
+        return bool(self.deepseek_key)
 
     def show_rules(self):
         self.rule_list.delete(*self.rule_list.get_children())
@@ -314,7 +333,7 @@ class App:
                  lambda r: self.offer_update(r) if r else messagebox.showinfo("检查更新", "当前已是最新版本。"))
 
     def offer_update(self, release):
-        if self.busy:
+        if self.busy or self.root.grab_current() is not None:
             self.root.after(3000, lambda: self.offer_update(release))
             return
         if not messagebox.askyesno("发现新版本", f"下载 {release.version} 更新？安装包将通过 GitHub 加速器下载并验证签名。"):

@@ -2,18 +2,23 @@
 from __future__ import annotations
 
 import os
+import threading
 import tkinter as tk
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter.scrolledtext import ScrolledText
 
 from PIL import Image, ImageOps, ImageTk
 
+from deepseek_compare import review_suggestion
+from deepseek_receipt import DeepSeekError, recognize_deepseek
 from ledger import LedgerRow, evaluate, export_workbook, infer_rule, recommend
 from receipt import Receipt, ReceiptItem, recognize
 
+PHOTO_TYPES = [("票据照片", "*.jpg *.jpeg *.png *.bmp *.webp"), ("全部文件", "*.*")]
 
 @dataclass
 class Draft:
@@ -45,17 +50,19 @@ class Review:
         self.rows = []
         bar = ttk.Frame(parent)
         bar.pack(fill="x")
-        for label, action in [("选择票据照片", self.add_images), ("手工补行", self.add_row),
+        for label, action in [("本机识别照片", self.add_images), ("DeepSeek 识别照片", self.deepseek_files), ("手工补行", self.add_row),
                               ("获取本批公示", self.fetch_batch), ("核对所选行", self.edit),
                               ("导出统计表副本", self.export)]:
             ttk.Button(bar, text=label, command=action).pack(side="left", padx=(0, 5))
         self.tree = table(parent, [("date","送货日期",94),("supplier","供应商",116),
             ("group","分表",62),("name","品名",130),("qty","数量",54),("unit","单位",48),
             ("price","送货价",68),("result","达标",54),("state","复核状态",100)])
+        self.tree.configure(selectmode="extended")
         self.tree.bind("<Double-1>", lambda _: self.edit())
         tools = ttk.Frame(parent)
         tools.pack(fill="x")
-        for label, action in [("查看整张原图", self.open_image), ("所选照片用云端重识别", self.cloud),
+        for label, action in [("查看整张原图", self.open_image), ("DeepSeek 复核所选照片", self.deepseek_selected),
+                              ("百度重识别当前照片", self.cloud),
                               ("移除所选行", self.remove)]:
             ttk.Button(tools, text=label, command=action).pack(side="left", padx=(0, 5))
         self.summary = tk.StringVar(value="请选择一批照片。识别后的行可双击核对。")
@@ -63,6 +70,9 @@ class Review:
 
     def selected(self):
         sel = self.tree.selection()
+        focus = self.tree.focus()
+        if focus in sel:
+            return int(focus)
         return int(sel[0]) if sel else None
 
     def refresh(self, index=None):
@@ -87,7 +97,7 @@ class Review:
 
     def add_images(self):
         files = filedialog.askopenfilenames(title="选择送货单、销售单或出库单照片",
-                 filetypes=[("票据照片", "*.jpg *.jpeg *.png *.bmp *.webp"), ("全部文件","*.*")])
+                 filetypes=PHOTO_TYPES)
         existing = {r.receipt.source for r in self.rows}
         files = [str(Path(f).resolve()) for f in files if str(Path(f).resolve()) not in existing]
         if not files:
@@ -125,6 +135,108 @@ class Review:
         i = self.selected()
         if i is not None and self.rows[i].receipt.source:
             os.startfile(self.rows[i].receipt.source)
+
+    def deepseek_files(self):
+        files = filedialog.askopenfilenames(title="选择要用 DeepSeek 识别的照片，可多选", filetypes=PHOTO_TYPES)
+        if files:
+            self.deepseek_batch(files)
+
+    def deepseek_selected(self):
+        sources = [self.rows[int(i)].receipt.source for i in self.tree.selection()]
+        if not any(sources):
+            messagebox.showinfo("DeepSeek 复核", "请选择带原图的明细。按 Ctrl 或 Shift 可选多张票据。", parent=self.app.root)
+            return
+        self.deepseek_batch(s for s in sources if s)
+
+    def deepseek_batch(self, sources):
+        if self.app.busy:
+            messagebox.showinfo("任务进行中", self.app.status.get(), parent=self.app.root)
+            return
+        files = list(dict.fromkeys(Path(src).resolve() for src in sources))
+        if not files:
+            return
+        count = len(files)
+        if not messagebox.askyesno("发送照片给 DeepSeek",
+                f"将选中的 {count} 张整张票据照片发送给 DeepSeek 识别？费用按您的 API 账户计。"
+                "\n同一照片只发送一次，已有明细的差异由您选择是否采用。", parent=self.app.root):
+            return
+        if not self.app.deepseek_key and not self.app.configure_deepseek():
+            return
+        api_key = self.app.deepseek_key
+        stop = threading.Event()
+        progress = tk.Toplevel(self.app.root)
+        progress.title("DeepSeek 批量识别")
+        progress.transient(self.app.root)
+        progress.grab_set()
+        ttk.Label(progress, textvariable=self.app.status, padding=14, wraplength=500).pack(fill="x")
+        def cancel():
+            stop.set()
+            cancel_button.configure(text="等待当前照片返回…", state="disabled")
+        cancel_button = ttk.Button(progress, text="停止后续照片", command=cancel)
+        cancel_button.pack(padx=14, pady=(0, 12))
+        progress.protocol("WM_DELETE_WINDOW", cancel)
+
+        def work():
+            results, errors = [], []
+            for index, source in enumerate(files, 1):
+                if stop.is_set():
+                    break
+                self.app.queue.put(("status", None, f"DeepSeek 正在识别 {index}/{count}　{source.name}"))
+                try:
+                    receipt = recognize_deepseek(str(source), api_key)
+                    if not receipt.items:
+                        raise ValueError("未读到商品明细，请查看原图。")
+                    results.append((source, receipt))
+                except (ValueError, OSError, RuntimeError) as exc:
+                    errors.append(f"{source.name}　{exc}")
+                    if isinstance(exc, DeepSeekError) and exc.stop_batch:
+                        break
+                except Exception:
+                    errors.append(f"{source.name}　未能处理这张照片，请对照原图或重新选择文件。")
+            return results, errors
+
+        def done(outcome):
+            progress.destroy()
+            results, errors = outcome
+            new_count = 0
+            revised = 0
+            for source, receipt in results:
+                positions = [i for i, d in enumerate(self.rows) if d.receipt.source and Path(d.receipt.source) == source]
+                if not positions:
+                    self.append(receipt)
+                    new_count += 1
+                    continue
+                drafts = [self.rows[i] for i in positions]
+                changed = review_suggestion(self.app.root, drafts, receipt)
+                if changed is not None:
+                    for i, replacement in zip(positions, changed):
+                        self.rows[i] = replacement
+                    last = positions[-1] + 1
+                    self.rows[last:last] = changed[len(positions):]
+                    revised += 1
+            self.refresh()
+            unprocessed = count - len(results) - len(errors)
+            summary = (f"DeepSeek 已识别 {len(results)}/{count} 张，新增 {new_count} 张草稿，"
+                       f"已采纳差异 {revised} 张。失败 {len(errors)} 张，未处理 {unprocessed} 张。")
+            self.app.status.set(summary)
+            if errors:
+                self.show_deepseek_errors(summary, errors)
+
+        def failed(message):
+            progress.destroy()
+            messagebox.showerror("DeepSeek 识别未完成", message, parent=self.app.root)
+        self.app.run("正在准备照片…", work, done, failed)
+
+    def show_deepseek_errors(self, summary, errors):
+        window = tk.Toplevel(self.app.root)
+        window.title("DeepSeek 识别结果")
+        window.transient(self.app.root)
+        ttk.Label(window, text=summary, padding=8, wraplength=620).pack(anchor="w")
+        details = ScrolledText(window, width=70, height=min(12, len(errors) * 2 + 1), wrap="word")
+        details.insert("1.0", "\n".join(errors))
+        details.configure(state="disabled")
+        details.pack(fill="both", expand=True, padx=8)
+        ttk.Button(window, text="关闭", command=window.destroy).pack(anchor="e", padx=8, pady=8)
 
     def cloud(self):
         i = self.selected()
@@ -408,6 +520,7 @@ class Editor:
             r = self.row.receipt
             header = (day,supplier,group,self.value("number"))
             if header != (r.date,r.supplier,r.group,r.number):
+                r.identity_history = r.prior_headers_for(supplier, self.value("number"))
                 r.date,r.supplier,r.group,r.number = header
                 for other in self.review.rows:
                     if other.receipt is r:

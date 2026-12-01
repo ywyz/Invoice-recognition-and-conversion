@@ -1,11 +1,13 @@
 import hashlib
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
 
 from ledger import DEFAULT_RULES, LedgerRow, evaluate, export_workbook, infer_rule, recommend
 from prices import PriceRow
@@ -183,6 +185,62 @@ class ExportTests(unittest.TestCase):
         self.assertEqual((report.skipped, report.added), (1, 1))
         report = export_workbook(out, self.root / "再次.xlsx", [self.row, same_food])
         self.assertEqual((report.skipped, report.added), (2, 0))
+
+    def test_corrected_photo_matches_old_and_new_workbook_ids(self):
+        from deepseek_compare import apply_differences, differences, match_items
+        from review import Draft
+
+        # Recreate the exact cell note emitted before photo IDs were introduced.
+        photo = self.root / "original.jpg"
+        photo.write_bytes(b"fixture-photo-A")
+        original = replace(self.receipt, supplier="旧供应商", number="OCR-24", source=str(photo))
+        original_row = replace(self.row, receipt=original)
+        legacy_book = self.root / "legacy.xlsx"
+        self.assertEqual(export_workbook(self.source, legacy_book, [original_row]).added, 1)
+        book = load_workbook(legacy_book)
+        comment_cell = book["教职工"]["N4"]
+        lines = comment_cell.comment.text.splitlines()
+        self.assertIn("receipt-line-id: " + hashlib.sha256("旧供应商|票号|OCR-24|1".encode()).hexdigest(), lines)
+        comment_cell.comment = Comment("\n".join(s for s in lines if not s.startswith("receipt-photo-line-id:")), "核查")
+        book.save(legacy_book)
+        book.close()
+
+        drafts = [Draft(original, self.row.item)]
+        ai = replace(original, supplier="新供应商", number="ABC-24", items=[self.row.item])
+        pairs = match_items(drafts, ai)
+        merged = apply_differences(drafts, ai, differences(drafts, ai, pairs), pairs)
+        self.assertEqual(merged[0].receipt.identity_history, (("旧供应商", "OCR-24"),))
+        corrected = replace(self.row, receipt=merged[0].receipt)
+        out = self.root / "corrected.xlsx"
+        preview = export_workbook(legacy_book, out, [corrected], dry_run=True)
+        self.assertEqual((preview.added, len(preview.conflicts)), (0, 1))
+        self.assertIn("单据编号 OCR-24 → ABC-24", preview.conflicts[0])
+        result = export_workbook(legacy_book, out, [corrected], replace_conflicts=set(preview.conflicts))
+        self.assertEqual((result.added, result.replaced), (0, 1))
+        book = load_workbook(out)
+        note = book["教职工"]["N4"].comment.text
+        self.assertIn("单据编号：ABC-24", note)
+        self.assertIn("receipt-photo-line-id:", note)
+        self.assertNotIn(str(photo), note)
+        book.close()
+        moved = self.root / "renamed.jpg"
+        photo.rename(moved)
+        # Fresh recognition has no old headers, even if its OCR text changes again.
+        fresh = replace(ai, source=str(moved), identity_history=())
+        repeat = self.root / "repeat.xlsx"
+        repeated = export_workbook(out, repeat, [replace(self.row, receipt=fresh)])
+        self.assertEqual((repeated.skipped, repeated.added, len(repeated.conflicts)), (1, 0, 0))
+        changed = replace(fresh, number="unreadable")
+        check = export_workbook(out, repeat, [replace(self.row, receipt=changed)], dry_run=True)
+        self.assertEqual((check.added, len(check.conflicts)), (0, 1))
+
+        # An erroneous old identifier must not claim a line with another known photo.
+        another_photo = self.root / "other.jpg"
+        another_photo.write_bytes(b"fixture-photo-B")
+        other = replace(fresh, source=str(another_photo), number="ABC-25",
+                        identity_history=(("新供应商", "ABC-24"),))
+        other_report = export_workbook(out, repeat, [replace(self.row, receipt=other)], dry_run=True)
+        self.assertEqual((other_report.added, other_report.skipped, len(other_report.conflicts)), (1, 0, 0))
 
     def test_missing_official_price_is_a_conflict_and_fixed_limit_survives(self):
         self.receipt.group = "学生"

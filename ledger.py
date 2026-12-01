@@ -365,43 +365,61 @@ def _name(s):
     return aliases.get(name, name)
 
 
-def _identity(rec):
-    r, item = rec.receipt, rec.item
-    if r.number:
-        key = "票号|" + r.number
-    elif r.source and Path(r.source).is_file():
-        key = "照片|" + hashlib.sha256(Path(r.source).read_bytes()).hexdigest()
-    else:
-        return None
-    return hashlib.sha256(f"{_supplier(r.supplier)}|{key}|{item.line_no}".encode()).hexdigest()
+def _identities(rec, photo_hashes):
+    r, line = rec.receipt, rec.item.line_no
+    if r.source and r.source not in photo_hashes:
+        try:
+            with Path(r.source).open("rb") as stream:
+                photo_hashes[r.source] = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError:
+            photo_hashes[r.source] = None
+    digest = photo_hashes.get(r.source)
+    photo = hashlib.sha256(f"{digest}|{line}".encode()).hexdigest() if digest else None
+
+    def legacy(supplier, number):
+        if not number and not digest:
+            return None
+        key = "票号|" + number if number else "照片|" + digest
+        return hashlib.sha256(f"{_supplier(supplier)}|{key}|{line}".encode()).hexdigest()
+
+    current = legacy(r.supplier, r.number)
+    aliases = {legacy(supplier, number) for supplier, number in r.identity_history}
+    return current, photo, aliases - {None, current}
 
 
-def _marker(sheet, n):
-    comment = sheet.cell(n, 14).comment
-    if comment:
-        match = re.search(r"^receipt-line-id: ([0-9a-f]{64})$", comment.text, re.M)
-        if match:
-            return match[1]
-    return None
+def _markers(comment):
+    text = comment.text if comment else ""
+    marker = re.search(r"^receipt-line-id: ([0-9a-f]{64})$", text, re.M)
+    photos = set(re.findall(r"^receipt-photo-line-id: ([0-9a-f]{64})$", text, re.M))
+    return marker[1] if marker else None, photos
 
 
-def _claim(sheet, n, identity, note):
-    if identity and not _marker(sheet, n):
-        cell = sheet.cell(n, 14)
-        comment = cell.comment.text + "\n" if cell.comment else ""
-        if note:
-            comment += note + "\n"
-        cell.comment = Comment(comment + "receipt-line-id: " + identity, "食材核价")
+def _claim(sheet, n, current, photo, note):
+    cell = sheet.cell(n, 14)
+    marker, photos = _markers(cell.comment)
+    if not current or (current == marker and (not photo or photo in photos)):
+        return
+    lines = cell.comment.text.splitlines() if cell.comment else []
+    if marker:
+        lines.remove("receipt-line-id: " + marker)
+    elif note:
+        lines.append(note)
+    lines.append("receipt-line-id: " + current)
+    if photo and photo not in photos:
+        lines.append("receipt-photo-line-id: " + photo)
+    cell.comment = Comment("\n".join(lines), cell.comment.author if cell.comment else "食材核价")
 
 
-def _locations(book, rec, identity):
+def _locations(book, rec, current, photo, aliases):
     by_id, by_name = [], []
     for title in _SHEETS:
         sheet = book[title]
         for n in range(4, sheet.max_row + 1):
-            marker = _marker(sheet, n)
-            if marker:
-                if marker == identity:
+            marker, photos = _markers(sheet.cell(n, 14).comment)
+            if marker or photos:
+                # An earlier OCR ticket number may accidentally identify another
+                # ticket. Use that weaker fallback only on pre-photo-ID workbooks.
+                if photo in photos or (marker and (marker == current or (not photos and marker in aliases))):
                     by_id.append((title, n))
                 continue
             if (
@@ -410,7 +428,7 @@ def _locations(book, rec, identity):
                 and _name(sheet.cell(n, 4).value) == _name(rec.item.name)
             ):
                 by_name.append((title, n))
-    return by_id or by_name
+    return by_id or by_name, len(by_id) > 1
 
 
 def _uses_market(sheet, n):
@@ -444,6 +462,11 @@ def _differences(sheet, n, cached, rec):
         ("送货价", _value(sheet.cell(n, 8), cached), e.price),
         ("供货量", _value(sheet.cell(n, 10), cached), e.quantity),
     ]
+    comment = sheet.cell(n, 14).comment
+    if comment and _markers(comment)[0]:
+        old_number = re.search(r"^单据编号：(.*)$", comment.text, re.M)
+        if old_number:
+            checks.append(("单据编号", old_number[1], r.number))
     if e.ratio is not None:
         checks.extend(
             [
@@ -489,7 +512,7 @@ def _formulas(sheet, n, require_market=False):
     sheet.cell(n, 13).value = f'=IF({complete},ROUND(MAX(0,H{n}-G{n})*J{n},2),"")'
 
 
-def _write(sheet, n, rec, identity):
+def _write(sheet, n, rec, identity, photos):
     r, i, e = rec.receipt, rec.item, rec.evaluation
     if not sheet.cell(n, 1).value:
         numbers = (
@@ -527,6 +550,7 @@ def _write(sheet, n, rec, identity):
         comment.append("单据编号：" + r.number)
     if identity:
         comment.append("receipt-line-id: " + identity)
+    comment.extend("receipt-photo-line-id: " + key for key in sorted(photos))
     sheet.cell(n, 14).comment = Comment("\n".join(comment), "食材核价")
 
 
@@ -544,6 +568,7 @@ def export_workbook(
     book = load_workbook(source)
     cached = load_workbook(source, data_only=True)
     report = ExportReport()
+    photo_hashes = {}
     try:
         for title in _SHEETS:
             if title not in book:
@@ -556,14 +581,15 @@ def export_workbook(
             r = rec.receipt
             if r.group not in _SHEETS or not _day(r.date) or not r.supplier or not rec.item.name:
                 raise ValueError("导出前请核对用餐对象、送货日期、供应商和品名。")
-            identity = _identity(rec)
-            places = _locations(book, rec, identity)
+            identity, photo, aliases = _identities(rec, photo_hashes)
+            photos = {photo} if photo else set()
+            places, ambiguous = _locations(book, rec, identity, photo, aliases)
             correct = [(t, n) for t, n in places if t == r.group]
             differences = {(t, n): _differences(book[t], n, cached[t], rec) for t, n in places}
             matching = [(t, n) for t, n in correct if not differences[(t, n)]]
-            if len(matching) == 1:
+            if len(matching) == 1 and not ambiguous:
                 title, n = matching[0]
-                _claim(book[title], n, identity, rec.note)
+                _claim(book[title], n, identity, photo, rec.note)
                 _formulas(book[title], n, require_market=_uses_market(book[title], n))
                 if book[title].cell(n, 11).value is None:
                     book[title].cell(
@@ -572,7 +598,7 @@ def export_workbook(
                 report.skipped += 1
                 continue
             if places:
-                eligible = correct or places
+                eligible = places if ambiguous else (correct or places)
                 where = "；".join(
                     f"{t}第{n}行（{'，'.join(differences[t, n]) or '重复候选'}）" for t, n in eligible
                 )
@@ -584,6 +610,7 @@ def export_workbook(
                     report.conflicts.append(details)
                     continue
                 old_title, old_n = eligible[0]
+                photos.update(_markers(book[old_title].cell(old_n, 14).comment)[1])
                 if old_title == r.group:
                     n = old_n
                 else:
@@ -595,7 +622,7 @@ def export_workbook(
             else:
                 n = _next(book[r.group])
                 report.added += 1
-            _write(book[r.group], n, rec, identity)
+            _write(book[r.group], n, rec, identity, photos)
         if dry_run:
             return report
         # Correct the historical template's signed M=J*L formula on the exported copy.

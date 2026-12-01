@@ -35,6 +35,14 @@ class Receipt:
     items: list[ReceiptItem] = field(default_factory=list)
     source: str = ""
     warnings: list[str] = field(default_factory=list)
+    identity_history: tuple[tuple[str, str], ...] = ()
+
+    def prior_headers_for(self, supplier, number):
+        """Remember earlier OCR headers of this source for matching legacy workbook IDs."""
+        old = (self.supplier, self.number)
+        if self.source and old != (supplier, number) and old not in self.identity_history:
+            return (*self.identity_history, old)
+        return self.identity_history
 
 
 def number(value):
