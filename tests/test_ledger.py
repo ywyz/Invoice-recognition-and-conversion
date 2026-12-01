@@ -1,0 +1,171 @@
+import hashlib
+import tempfile
+import unittest
+from datetime import date
+from decimal import Decimal as D
+from pathlib import Path
+
+from openpyxl import Workbook, load_workbook
+
+from ledger import DEFAULT_RULES, LedgerRow, evaluate, export_workbook, infer_rule, recommend
+from prices import PriceRow
+from receipt import Receipt, ReceiptItem
+
+
+def food(name, qty, price, unit="斤", spec=""):
+    return ReceiptItem(name=name, unit=unit, quantity=D(qty), price=D(price), spec=spec, line_no=1)
+
+
+class ComparisonTests(unittest.TestCase):
+    def test_fractional_limit_and_no_offset(self):
+        items = [food("青椒", "2", "2.93"), food("土豆", "29", "1.80")]
+        values = [
+            evaluate(i, "润思达", "蔬菜", DEFAULT_RULES, p) for i, p in zip(items, ("4.64", "2.86"))
+        ]
+        self.assertEqual(values[0].limit, D("2.9232"))
+        self.assertEqual([e.status for e in values], ["×", "√"])
+        self.assertEqual(sum(e.excess for e in values), D(".01"))
+        tiny = evaluate(food("胡萝卜", "1", "1.85"), "润思达", "蔬菜", DEFAULT_RULES, "2.93")
+        self.assertEqual((tiny.status, tiny.excess), ("×", D("0.00")))
+
+    def test_kg_fixed_and_missing_price(self):
+        item = food("月日源虾仁", "14.5", "64.60", "公斤")
+        e = evaluate(item, "月日源", "虾仁", DEFAULT_RULES)
+        self.assertEqual(
+            (e.unit, e.quantity, e.price, e.total, e.limit),
+            ("斤", D("29"), D("32.3"), D("936.70"), D("38")),
+        )
+        e = evaluate(item, "月日源", "水产", DEFAULT_RULES, PriceRow("虾仁", "", "元/公斤", D("76")))
+        self.assertEqual((e.market_price, e.limit), (D(38), D("31.54")))
+        e = evaluate(item, "月日源", "水产", DEFAULT_RULES, PriceRow("虾仁", "", "元/袋", D(76)))
+        self.assertEqual((e.limit, e.excess, e.status), (None, None, "待核"))
+
+    def test_contract_and_milk(self):
+        item = food("鲜牛奶", "180", "2.22", "袋", "200ml")
+        self.assertEqual(evaluate(item, "天天", "天天牛奶", DEFAULT_RULES).limit, D("2.22"))
+        self.assertIsNone(
+            evaluate(food("酸奶", "1", "2", "袋", ""), "月日源", "月日源酸奶", DEFAULT_RULES).limit
+        )
+        bread = food("面包", "4", "9", "袋", "360g×12")
+        self.assertEqual(evaluate(bread, "天天", "约定价", DEFAULT_RULES).status, "待核")
+        self.assertEqual(
+            evaluate(bread, "天天", "约定价", DEFAULT_RULES, contract_price="8.75").excess, D("1.00")
+        )
+        self.assertEqual(infer_rule("进口香蕉", "海安润思达食品有限公司"), "润思达水果")
+
+    def test_ceiling_candidate_selection(self):
+        banana = [PriceRow("香蕉", "进口一级", "元/500克", D(p)) for p in ("3.00", "3.52", "3.55")]
+        banana.append(PriceRow("香蕉", "国产一级", "元/500克", D("3.52")))
+        self.assertEqual(recommend("进口香蕉", "", "7.04", banana, reference_unit="公斤")[0], banana[1])
+        self.assertEqual(recommend("进口香蕉", "", "3.49", banana)[0], banana[1])
+        self.assertEqual(recommend("进口香蕉", "", "5", banana)[0], banana[0])
+        self.assertEqual(len(recommend("进口香蕉", "", None, banana)), 3)
+        self.assertEqual(recommend("牛腱", "", "50", [PriceRow("牛腩", "", "斤", D(50))]), [])
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / "template.xlsx"
+        book = Workbook()
+        book.active.title = "学生"
+        book.create_sheet("教职工")
+        headers = "序号 日期 供应商 品名 规定下浮率 当日市场价 按要求下浮后价格 送货价 是否符合下浮规定 当日供货量 合计 差价 超出金额 备注".split()
+        for sheet in book:
+            sheet.merge_cells("A1:N1")
+            for col, label in enumerate(headers, 1):
+                sheet.cell(3, col, label)
+            sheet.append(
+                [
+                    1,
+                    "2026.11.17",
+                    "福汇",
+                    "草鸡蛋",
+                    0.84,
+                    8.19,
+                    "=F4*E4",
+                    6.87,
+                    "√",
+                    14,
+                    None,
+                    "=H4-G4",
+                    "=J4*L4",
+                ]
+            )
+        for c in book["教职工"][4]:
+            c.value = None
+        book.save(self.source)
+        self.original = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        self.receipt = Receipt(date(2026, 11, 17), "福汇经贸", "教职工", "invoice-123")
+        item = food("草鸡蛋", "14", "6.87")
+        self.row = LedgerRow(self.receipt, item, evaluate(item, "福汇", "蛋类", DEFAULT_RULES, "8.19"))
+
+    def test_conflict_confirmed_copy_and_rerun(self):
+        out = self.root / "审计.xlsx"
+        before = export_workbook(self.source, out, [self.row], dry_run=True)
+        self.assertFalse(out.exists())
+        self.assertEqual(len(before.conflicts), 1)
+        self.assertIn("分表 学生 → 教职工", before.conflicts[0])
+        result = export_workbook(self.source, out, [self.row], replace_conflicts=set(before.conflicts))
+        self.assertEqual((result.replaced, result.added), (1, 0))
+        self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.original)
+        w = load_workbook(out)
+        self.assertIsNone(w["学生"]["D4"].value)
+        self.assertEqual(w["教职工"]["D4"].value, "草鸡蛋")
+        self.assertIn("MAX(0", w["教职工"]["M4"].value)
+        self.assertIn("A1:N1", str(w["学生"].merged_cells))
+        w.close()
+        result = export_workbook(out, self.root / "再次导出.xlsx", [self.row])
+        self.assertEqual((result.skipped, result.added, len(result.conflicts)), (1, 0, 0))
+
+    def test_legacy_values_and_notes_stay_safe(self):
+        item = food("=包装食品", "1", "12", "包")
+        row = LedgerRow(self.receipt, item, evaluate(item, "福汇", "约定价", DEFAULT_RULES), "=1+2")
+        out = self.root / "待核.xlsx"
+        result = export_workbook(self.source, out, [row])
+        self.assertEqual(result.added, 1)
+        w = load_workbook(out)
+        self.assertIn("MAX(0", w["学生"]["M4"].value)
+        self.assertEqual(w["教职工"]["D4"].data_type, "s")
+        self.assertEqual(w["教职工"]["N4"].data_type, "s")
+        self.assertIsNone(w["教职工"]["G4"].value)
+        self.assertIn('"待核"', w["教职工"]["I4"].value)
+        w.close()
+        with self.assertRaises(FileExistsError):
+            export_workbook(self.source, out, [row])
+        with self.assertRaises(ValueError):
+            export_workbook(self.source, self.source, [row], overwrite=True)
+
+    def test_distinct_tickets_can_repeat_same_food_and_quantity(self):
+        self.receipt.group = "学生"
+        second = Receipt(date(2026, 11, 17), "福汇经贸", "学生", "invoice-456")
+        same_food = LedgerRow(second, self.row.item, self.row.evaluation)
+        out = self.root / "两份.xlsx"
+        report = export_workbook(self.source, out, [self.row, same_food])
+        self.assertEqual((report.skipped, report.added), (1, 1))
+        report = export_workbook(out, self.root / "再次.xlsx", [self.row, same_food])
+        self.assertEqual((report.skipped, report.added), (2, 0))
+
+    def test_missing_official_price_is_a_conflict_and_fixed_limit_survives(self):
+        self.receipt.group = "学生"
+        row = LedgerRow(
+            self.receipt, self.row.item, evaluate(self.row.item, "福汇", "蛋类", DEFAULT_RULES)
+        )
+        w = load_workbook(self.source)
+        s = w["教职工"]
+        for j, v in enumerate(
+            [1, "2026.11.16", "水产", "虾仁", None, None, "=38", 32.3, "√", 1, None, None, -5.7], 1
+        ):
+            s.cell(4, j).value = v
+        w.save(self.source)
+        w.close()
+        out = self.root / "保留原价.xlsx"
+        report = export_workbook(self.source, out, [row])
+        self.assertIn("市场价 8.19 → 空/待核", report.conflicts[0])
+        w = load_workbook(out)
+        self.assertEqual(w["学生"]["F4"].value, 8.19)
+        self.assertNotIn("ISNUMBER(F4)", w["教职工"]["M4"].value)
+        self.assertIn("MAX(0", w["教职工"]["M4"].value)
+        w.close()

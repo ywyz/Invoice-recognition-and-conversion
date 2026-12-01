@@ -1,0 +1,621 @@
+"""Compare reviewed receipt lines and export them into a copy of the school template."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import tempfile
+import unicodedata
+from copy import copy
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+
+from openpyxl import load_workbook
+from openpyxl.comments import Comment
+from openpyxl.utils import get_column_letter
+
+from receipt import Receipt, ReceiptItem, number
+
+
+DEFAULT_RULES = {
+    name: {"mode": "ratio", "value": value}
+    for name, value in [
+        ("蔬菜", "0.63"),
+        ("水产", "0.83"),
+        ("蛋类", "0.84"),
+        ("熟鹌鹑蛋", "1.05"),
+        ("禽类", "0.84"),
+        ("牛肉", "0.78"),
+        ("豆制品", "0.78"),
+        ("猪产品", "0.79"),
+        ("润思达水果", "0.79"),
+        ("福汇水果", "0.80"),
+    ]
+}
+DEFAULT_RULES.update(
+    {
+        "月日源牛奶": {"mode": "milk", "value": "1.09"},
+        "月日源酸奶": {"mode": "milk", "value": "1.15"},
+        "天天牛奶": {"mode": "milk", "value": "1.11"},
+        "天天酸奶": {"mode": "milk", "value": "1.16"},
+        "巴沙鱼": {"mode": "fixed", "value": "13.8"},
+        "虾仁": {"mode": "fixed", "value": "38"},
+        "约定价": {"mode": "contract", "value": ""},
+    }
+)
+
+
+def _compact(s):
+    return re.sub(r"[\s*＊]", "", unicodedata.normalize("NFKC", str(s or ""))).lower()
+
+
+def _supplier(s):
+    text = _compact(s)
+    for marker in ("润思达", "福汇", "月日源", "天天", "苏食"):
+        if marker in text:
+            return marker
+    return text
+
+
+def infer_rule(name, supplier):
+    n, s = _compact(name), _supplier(supplier)
+    if "酸奶" in n or "牛奶" in n:
+        return s + ("酸奶" if "酸奶" in n else "牛奶") if s in ("月日源", "天天") else "约定价"
+    if "熟" in n and "鹌鹑蛋" in n:
+        return "熟鹌鹑蛋"
+    for food, key in (
+        ("巴沙鱼", "巴沙鱼"),
+        ("虾仁", "虾仁"),
+        ("鸡蛋", "蛋类"),
+        ("鹌鹑蛋", "蛋类"),
+        ("鸭蛋", "蛋类"),
+        ("牛肉", "牛肉"),
+        ("牛腱", "牛肉"),
+        ("牛腩", "牛肉"),
+        ("豆腐", "豆制品"),
+        ("百叶", "豆制品"),
+        ("香干", "豆制品"),
+        ("猪", "猪产品"),
+        ("精肉", "猪产品"),
+        ("碎肉", "猪产品"),
+        ("排骨", "猪产品"),
+        ("仔排", "猪产品"),
+        ("鸡", "禽类"),
+        ("鸭", "禽类"),
+        ("鱼", "水产"),
+        ("虾", "水产"),
+    ):
+        if food in n:
+            return key
+    if any(
+        f in n
+        for f in (
+            "香蕉",
+            "苹果",
+            "橘",
+            "橙",
+            "葡萄",
+            "猕猴桃",
+            "梨",
+            "西瓜",
+            "哈密瓜",
+            "桃",
+            "草莓",
+            "火龙果",
+        )
+    ):
+        return s + "水果" if s in ("福汇", "润思达") else "约定价"
+    if any(
+        f in n
+        for f in (
+            "菜",
+            "椒",
+            "萝卜",
+            "黄瓜",
+            "冬瓜",
+            "土豆",
+            "番茄",
+            "西红柿",
+            "葱",
+            "姜",
+            "蒜",
+            "莴笋",
+            "花椰",
+            "菇",
+            "茄子",
+            "毛豆",
+            "豆角",
+            "莲藕",
+            "秋葵",
+            "丝瓜",
+            "南瓜",
+            "山药",
+        )
+    ):
+        return "蔬菜"
+    return "约定价"
+
+
+_ALIASES = {
+    "西红柿": "番茄",
+    "洋芋": "土豆",
+    "马铃薯": "土豆",
+    "莴苣": "莴笋",
+    "花椰菜": "花菜",
+    "大蒜头": "蒜头",
+}
+
+
+def _food(s):
+    name = _compact(s)
+    for a, b in _ALIASES.items():
+        name = name.replace(a, b)
+    return name
+
+
+def _unit(s):
+    s = _compact(s).replace("元/", "").replace("人民币/", "")
+    if s in ("500克", "500g", "市斤", "斤"):
+        return "斤", Decimal(1)
+    if s in ("千克", "公斤", "kg", "1000克", "1000g"):
+        return "斤", Decimal(2)
+    if s in ("克", "g"):
+        return "斤", Decimal(".002")
+    return s, Decimal(1)
+
+
+def recommend(name, spec, reference, bulletin_rows, unit="斤", *, reference_unit=None):
+    """Return compatible candidates. The reviewer chooses the actual official record."""
+    wanted = _food(name)
+    reference = number(reference)
+    base_unit, factor = _unit(reference_unit or unit)
+    comparable = reference / factor if reference is not None and reference > 0 else None
+    matches = []
+    for row in bulletin_rows:
+        canonical, description = _food(row.name), _food(row.name + row.spec)
+        row_unit, row_factor = _unit(row.unit)
+        if row_unit != base_unit or not wanted or not canonical:
+            continue
+        if not (
+            wanted == canonical
+            or (len(canonical) > 1 and canonical in wanted)
+            or (len(wanted) > 1 and wanted in canonical)
+            or (wanted in description and len(wanted) > 1)
+        ):
+            continue
+        qualifiers = (
+            "进口",
+            "国产",
+            "有机",
+            "带皮",
+            "去皮",
+            "草鸡蛋",
+            "洋鸡蛋",
+            "牛腱",
+            "牛腩",
+            "活",
+            "冷冻",
+        )
+        combined = wanted + _food(spec)
+        if any(q in combined and q not in description for q in qualifiers):
+            continue
+        if any(
+            a in combined and b in description
+            for a, b in (
+                ("国产", "进口"),
+                ("去皮", "带皮"),
+                ("洋鸡蛋", "草鸡蛋"),
+                ("鲜", "冷冻"),
+                ("冷冻", "活"),
+            )
+        ):
+            continue
+        price = number(row.price)
+        if price is None or price <= 0:
+            continue
+        price /= row_factor
+        if comparable and abs(price - comparable) <= comparable * Decimal(".05"):
+            order = (0, abs(price - comparable), price)
+        else:
+            order = (1, price, price)
+        matches.append((order, row))
+    return [row for _, row in sorted(matches, key=lambda match: match[0])]
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    rule_key: str
+    unit: str
+    quantity: Decimal | None
+    price: Decimal | None
+    market_price: Decimal | None
+    ratio: Decimal | None
+    limit: Decimal | None
+    status: str
+    total: Decimal | None
+    difference: Decimal | None
+    excess: Decimal | None
+
+
+def _money(value):
+    return value.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+
+
+def _millilitres(spec, unit):
+    if unit not in ("盒", "瓶", "袋", "杯", "包"):
+        return None
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(ml|毫升|l|升)(?:/(?:盒|瓶|袋|杯|包))?", _compact(spec))
+    if not match:
+        return None
+    value = Decimal(match[1]) * (1000 if match[2] in ("l", "升") else 1)
+    return value if value > 0 else None
+
+
+def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=None, contract_price=None):
+    """Keep the unit limit exact; round only settlement and each positive excess to fen."""
+    unit, factor = _unit(item.unit)
+    quantity, price = number(item.quantity), number(item.price)
+    quantity = quantity * factor if quantity is not None else None
+    price = price / factor if price is not None else None
+    if hasattr(market_price, "unit"):
+        market_unit, market_price = market_price.unit, market_price.price
+    official_unit, official_factor = _unit(market_unit or unit)
+    market = number(market_price)
+    market = market / official_factor if market and market > 0 and official_unit == unit else None
+    rule = rules.get(rule_key, {})
+    mode, value = rule.get("mode"), number(rule.get("value"))
+    ratio = limit = None
+    if mode == "ratio" and value and value > 0:
+        ratio = value
+        if market is not None:
+            limit = market * ratio
+    elif mode == "fixed" and unit == "斤":
+        limit = value
+    elif mode == "milk" and value and (ml := _millilitres(item.spec, unit)):
+        limit = value * ml / 100
+    elif mode == "contract":
+        limit = number(contract_price)
+        if limit is None:
+            limit = value
+    if limit is not None and limit <= 0:
+        limit = None
+    complete = bool(unit and quantity is not None and quantity > 0 and price is not None and price >= 0)
+    total = _money(price * quantity) if complete else None
+    difference = price - limit if complete and limit is not None else None
+    excess = _money(max(Decimal(0), difference) * quantity) if difference is not None else None
+    status = "待核" if difference is None else ("×" if difference > 0 else "√")
+    return Evaluation(
+        rule_key, unit, quantity, price, market, ratio, limit, status, total, difference, excess
+    )
+
+
+@dataclass
+class LedgerRow:
+    receipt: Receipt
+    item: ReceiptItem
+    evaluation: Evaluation
+    note: str = ""
+
+
+@dataclass
+class ExportReport:
+    added: int = 0
+    skipped: int = 0
+    replaced: int = 0
+    conflicts: list[str] = field(default_factory=list)
+
+
+_SHEETS = ("学生", "教职工")
+_HEADERS = (
+    "序号",
+    "日期",
+    "供应商",
+    "品名",
+    "规定下浮率",
+    "当日市场价",
+    "按要求下浮后价格",
+    "送货价",
+    "是否符合下浮",
+    "当日供货量",
+    "合计",
+    "差价",
+    "超出金额",
+    "备注",
+)
+
+
+def _day(value):
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    match = re.fullmatch(r"(20\d{2})[./-](\d{1,2})[./-](\d{1,2})", str(value or "").strip())
+    return date(*map(int, match.groups())) if match else None
+
+
+def _value(cell, cached):
+    if cell.data_type != "f":
+        return number(cell.value)
+    val = number(cached[cell.coordinate].value)
+    if val is not None:
+        return val
+    match = re.fullmatch(r"=\s*(\d+(?:\.\d+)?)\s*(?:([*/])\s*(\d+(?:\.\d+)?))?\s*", cell.value)
+    if not match:
+        return None
+    val = Decimal(match[1])
+    if not match[2]:
+        return val
+    operand = Decimal(match[3])
+    return val * operand if match[2] == "*" else (val / operand if operand else None)
+
+
+def _name(s):
+    name = _food(s)
+    aliases = {"光明高品鲜牛奶": "牛奶", "月日源虾仁": "虾仁"}
+    return aliases.get(name, name)
+
+
+def _identity(rec):
+    r, item = rec.receipt, rec.item
+    if r.number:
+        key = "票号|" + r.number
+    elif r.source and Path(r.source).is_file():
+        key = "照片|" + hashlib.sha256(Path(r.source).read_bytes()).hexdigest()
+    else:
+        return None
+    return hashlib.sha256(f"{_supplier(r.supplier)}|{key}|{item.line_no}".encode()).hexdigest()
+
+
+def _marker(sheet, n):
+    comment = sheet.cell(n, 14).comment
+    if comment:
+        match = re.search(r"^receipt-line-id: ([0-9a-f]{64})$", comment.text, re.M)
+        if match:
+            return match[1]
+    return None
+
+
+def _claim(sheet, n, identity, note):
+    if identity and not _marker(sheet, n):
+        cell = sheet.cell(n, 14)
+        comment = cell.comment.text + "\n" if cell.comment else ""
+        if note:
+            comment += note + "\n"
+        cell.comment = Comment(comment + "receipt-line-id: " + identity, "食材核价")
+
+
+def _locations(book, rec, identity):
+    by_id, by_name = [], []
+    for title in _SHEETS:
+        sheet = book[title]
+        for n in range(4, sheet.max_row + 1):
+            marker = _marker(sheet, n)
+            if marker:
+                if marker == identity:
+                    by_id.append((title, n))
+                continue
+            if (
+                _day(sheet.cell(n, 2).value) == _day(rec.receipt.date)
+                and _supplier(sheet.cell(n, 3).value) == _supplier(rec.receipt.supplier)
+                and _name(sheet.cell(n, 4).value) == _name(rec.item.name)
+            ):
+                by_name.append((title, n))
+    return by_id or by_name
+
+
+def _uses_market(sheet, n):
+    cell = sheet.cell(n, 7)
+    return cell.data_type == "f" and bool(re.search(rf"(?<![A-Z])\$?F\$?{n}\b", cell.value, re.I))
+
+
+def _cap(sheet, n, cached):
+    cell = sheet.cell(n, 7)
+    if _uses_market(sheet, n):
+        market = _value(sheet.cell(n, 6), cached)
+        if market is None or market <= 0:
+            return None
+        expression = cell.value.upper().replace("$", "").replace(" ", "")
+        products = (f"E{n}*F{n}", f"F{n}*E{n}")
+        if any(
+            expression == "=" + p or expression.startswith("=IF(") and p in expression for p in products
+        ):
+            ratio = _value(sheet.cell(n, 5), cached)
+            return market * ratio if ratio is not None else None
+    return _value(cell, cached)
+
+
+def _differences(sheet, n, cached, rec):
+    e, r = rec.evaluation, rec.receipt
+    checks = [
+        ("分表", sheet.title, r.group),
+        ("日期", _day(sheet.cell(n, 2).value), _day(r.date)),
+        ("供应商", _supplier(sheet.cell(n, 3).value), _supplier(r.supplier)),
+        ("品名", _name(sheet.cell(n, 4).value), _name(rec.item.name)),
+        ("送货价", _value(sheet.cell(n, 8), cached), e.price),
+        ("供货量", _value(sheet.cell(n, 10), cached), e.quantity),
+    ]
+    if e.ratio is not None:
+        checks.extend(
+            [
+                ("折扣系数", _value(sheet.cell(n, 5), cached), e.ratio),
+                ("市场价", _value(sheet.cell(n, 6), cached), e.market_price),
+            ]
+        )
+    checks.append(("价格上限", _cap(sheet, n, cached), e.limit))
+    total = _value(sheet.cell(n, 11), cached)
+    if total is not None:
+        checks.append(("合计", total, e.total))
+    def display(v):
+        return "空/待核" if v is None else str(v)
+
+    return [f"{label} {display(old)} → {display(new)}" for label, old, new in checks if old != new]
+
+
+def _next(sheet):
+    used = [
+        n
+        for n in range(4, sheet.max_row + 1)
+        if any(sheet.cell(n, c).value is not None for c in (2, 3, 4))
+    ]
+    n = max(used, default=3) + 1
+    if n > sheet.max_row:
+        for col in range(1, 15):
+            sheet.cell(n, col)._style = copy(sheet.cell(n - 1, col)._style)
+        sheet.row_dimensions[n].height = sheet.row_dimensions[n - 1].height
+    return n
+
+
+def _write_text(cell, value):
+    cell.value = value
+    if isinstance(value, str):
+        cell.data_type = "s"
+
+
+def _formulas(sheet, n, require_market=False):
+    extra = f",ISNUMBER(F{n}),F{n}>0" if require_market else ""
+    complete = f"AND(ISNUMBER(H{n}),H{n}>=0,ISNUMBER(G{n}),G{n}>0,ISNUMBER(J{n}),J{n}>0{extra})"
+    sheet.cell(n, 9).value = f'=IF({complete},IF(H{n}>G{n},"×","√"),"待核")'
+    sheet.cell(n, 12).value = f'=IF(ISNUMBER(G{n}),IF({complete},H{n}-G{n},""),"")'
+    sheet.cell(n, 13).value = f'=IF({complete},ROUND(MAX(0,H{n}-G{n})*J{n},2),"")'
+
+
+def _write(sheet, n, rec, identity):
+    r, i, e = rec.receipt, rec.item, rec.evaluation
+    if not sheet.cell(n, 1).value:
+        numbers = (
+            [
+                c.value
+                for row in sheet.iter_rows(min_row=4, max_row=n - 1, max_col=1)
+                for c in row
+                if isinstance(c.value, int)
+            ]
+            if n > 4
+            else []
+        )
+        sheet.cell(n, 1).value = max(numbers, default=0) + 1
+    sheet.cell(n, 2).value = _day(r.date)
+    sheet.cell(n, 2).number_format = "yyyy.mm.dd"
+    for col, text in [(3, r.supplier), (4, i.name), (14, rec.note)]:
+        _write_text(sheet.cell(n, col), text or None)
+    sheet.cell(n, 5).value = e.ratio
+    sheet.cell(n, 5).number_format = "0.00%"
+    sheet.cell(n, 6).value = e.market_price
+    sheet.cell(n, 7).value = (
+        f'=IF(AND(ISNUMBER(E{n}),ISNUMBER(F{n}),F{n}>0),E{n}*F{n},"")'
+        if e.ratio is not None
+        else e.limit
+    )
+    sheet.cell(n, 8).value = e.price
+    sheet.cell(n, 10).value = e.quantity
+    sheet.cell(n, 11).value = f'=IF(AND(ISNUMBER(H{n}),ISNUMBER(J{n})),ROUND(H{n}*J{n},2),"")'
+    for c in (6, 7, 8, 12):
+        sheet.cell(n, c).number_format = "0.00####"
+    sheet.cell(n, 13).number_format = "#,##0.00"
+    _formulas(sheet, n)
+    comment = [f"核价规则：{e.rule_key}", f"计价单位：{e.unit}"]
+    if r.number:
+        comment.append("单据编号：" + r.number)
+    if identity:
+        comment.append("receipt-line-id: " + identity)
+    sheet.cell(n, 14).comment = Comment("\n".join(comment), "食材核价")
+
+
+def export_workbook(
+    source, destination, records, replace_conflicts=False, *, dry_run=False, overwrite=False
+):
+    """Publish a complete new workbook atomically. Historical conflicts require opt-in."""
+    source, destination = Path(source).resolve(), Path(destination).resolve()
+    if destination == source:
+        raise ValueError("请选择与原表不同的输出文件。")
+    if destination.exists() and not (dry_run or overwrite):
+        raise FileExistsError("输出文件已存在，请选择新文件名。")
+    if destination.suffix.lower() != ".xlsx":
+        raise ValueError("输出文件须使用 .xlsx 扩展名。")
+    book = load_workbook(source)
+    cached = load_workbook(source, data_only=True)
+    report = ExportReport()
+    try:
+        for title in _SHEETS:
+            if title not in book:
+                raise ValueError(f"工作簿缺少“{title}”工作表。")
+            sheet = book[title]
+            for c, header in enumerate(_HEADERS, 1):
+                if not str(sheet.cell(3, c).value or "").startswith(header):
+                    raise ValueError(f"{title}表 {get_column_letter(c)}3 与模板表头不符。")
+        for rec in records:
+            r = rec.receipt
+            if r.group not in _SHEETS or not _day(r.date) or not r.supplier or not rec.item.name:
+                raise ValueError("导出前请核对用餐对象、送货日期、供应商和品名。")
+            identity = _identity(rec)
+            places = _locations(book, rec, identity)
+            correct = [(t, n) for t, n in places if t == r.group]
+            differences = {(t, n): _differences(book[t], n, cached[t], rec) for t, n in places}
+            matching = [(t, n) for t, n in correct if not differences[(t, n)]]
+            if len(matching) == 1:
+                title, n = matching[0]
+                _claim(book[title], n, identity, rec.note)
+                _formulas(book[title], n, require_market=_uses_market(book[title], n))
+                if book[title].cell(n, 11).value is None:
+                    book[title].cell(
+                        n, 11
+                    ).value = f'=IF(AND(ISNUMBER(H{n}),ISNUMBER(J{n})),ROUND(H{n}*J{n},2),"")'
+                report.skipped += 1
+                continue
+            if places:
+                eligible = correct or places
+                where = "；".join(
+                    f"{t}第{n}行（{'，'.join(differences[t, n]) or '重复候选'}）" for t, n in eligible
+                )
+                details = f"{r.date} {r.group} {rec.item.name}：{where}"
+                confirmed = replace_conflicts is True or (
+                    isinstance(replace_conflicts, (set, list, tuple)) and details in replace_conflicts
+                )
+                if len(eligible) != 1 or not confirmed:
+                    report.conflicts.append(details)
+                    continue
+                old_title, old_n = eligible[0]
+                if old_title == r.group:
+                    n = old_n
+                else:
+                    for c in range(2, 15):
+                        book[old_title].cell(old_n, c).value = None
+                        book[old_title].cell(old_n, c).comment = None
+                    n = _next(book[r.group])
+                report.replaced += 1
+            else:
+                n = _next(book[r.group])
+                report.added += 1
+            _write(book[r.group], n, rec, identity)
+        if dry_run:
+            return report
+        # Correct the historical template's signed M=J*L formula on the exported copy.
+        for title in _SHEETS:
+            sheet = book[title]
+            for n in range(4, sheet.max_row + 1):
+                has_data = any(sheet.cell(n, c).value is not None for c in (2, 3, 4, 8, 10))
+                if has_data or (
+                    sheet.cell(n, 13).data_type == "n" and sheet.cell(n, 13).value is not None
+                ):
+                    _formulas(sheet, n, require_market=_uses_market(sheet, n))
+        book.calculation.fullCalcOnLoad = True
+        book.calculation.calcMode = "auto"
+        fd, temp = tempfile.mkstemp(suffix=".xlsx", dir=destination.parent)
+        os.close(fd)
+        try:
+            book.save(temp)
+            if overwrite:
+                os.replace(temp, destination)
+            elif os.name == "nt":
+                # A same-volume rename on Windows fails if the destination exists.
+                os.rename(temp, destination)
+            else:
+                os.link(temp, destination)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    finally:
+        cached.close()
+        book.close()
+    return report

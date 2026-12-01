@@ -1,0 +1,351 @@
+"""Windows desktop entry point for the ingredient price audit."""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import tkinter as tk
+import webbrowser
+from datetime import date, timedelta
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from ledger import DEFAULT_RULES
+from prices import CATALOG_URL, PriceStore
+from review import Review
+from updater import apply_update, check_update, download_update
+from version import REPOSITORY, VERSION
+
+
+def read_settings(path):
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {}
+
+
+def table(parent, columns, height=12):
+    frame = ttk.Frame(parent)
+    frame.pack(fill="both", expand=True, pady=5)
+    tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings",
+                        selectmode="browse", height=height)
+    for key, label, width in columns:
+        tree.heading(key, text=label)
+        tree.column(key, width=width, anchor="w")
+    bar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=bar.set)
+    tree.pack(side="left", fill="both", expand=True)
+    bar.pack(side="right", fill="y")
+    return tree
+
+
+class App:
+    def __init__(self, root, home):
+        self.root = root
+        self.home = Path(home)
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.settings_file = self.home / "settings.json"
+        self.settings = read_settings(self.settings_file)
+        self.store = PriceStore(self.home / "prices")
+        self.by_delivery = {}
+        self.active = None
+        self.queue = queue.Queue()
+        self.busy = False
+        root.title(f"食材价格核查  {VERSION}")
+        root.geometry("1100x750")
+        root.minsize(850, 600)
+        root.option_add("*Font", "{Microsoft YaHei UI} 10")
+        outer = ttk.Frame(root, padding=12)
+        outer.pack(fill="both", expand=True)
+        self.tabs = ttk.Notebook(outer)
+        self.tabs.pack(fill="both", expand=True)
+        self.price_tab = ttk.Frame(self.tabs, padding=12)
+        self.audit_tab = ttk.Frame(self.tabs, padding=12)
+        self.config_tab = ttk.Frame(self.tabs, padding=12)
+        for tab, title in [(self.audit_tab, "票据核价"), (self.price_tab, "发改委价格表"),
+                           (self.config_tab, "规则与更新")]:
+            self.tabs.add(tab, text=title)
+        self.status = tk.StringVar(value="就绪")
+        ttk.Label(outer, textvariable=self.status, wraplength=990).pack(fill="x", pady=(6, 0))
+        self.build_prices()
+        self.review = Review(self, self.audit_tab, table)
+        self.build_settings()
+        self.refresh_cache()
+        self.root.after(100, self.poll)
+        if self.settings.get("auto_update", True):
+            self.root.after(1400, self.startup_check)
+
+    def save_settings(self):
+        temporary = self.settings_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.settings, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, self.settings_file)
+
+    def run(self, title, work, done, on_error=None):
+        if self.busy:
+            messagebox.showinfo("任务进行中", self.status.get(), parent=self.root)
+            return
+        self.busy = True
+        self.status.set(title)
+
+        def worker():
+            try:
+                result = work()
+                self.queue.put(("done", done, result))
+            except Exception as exc:
+                self.queue.put(("error", on_error, str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll(self):
+        try:
+            while True:
+                event, callback, value = self.queue.get_nowait()
+                if event == "status":
+                    self.status.set(value)
+                    continue
+                if event == "update":
+                    if value:
+                        self.offer_update(value)
+                    continue
+                self.busy = False
+                if event == "error":
+                    self.status.set(value)
+                    if callback:
+                        callback(value)
+                    else:
+                        messagebox.showerror("处理未完成", value, parent=self.root)
+                else:
+                    self.status.set("就绪")
+                    callback(value)
+        except queue.Empty:
+            pass
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.status.set(str(exc))
+            messagebox.showerror("处理未完成", str(exc), parent=self.root)
+        finally:
+            self.root.after(100, self.poll)
+
+    def build_prices(self):
+        top = ttk.Frame(self.price_tab)
+        top.pack(fill="x")
+        ttk.Label(top, text="送货日期").pack(side="left")
+        self.day = tk.StringVar(value=date.today().isoformat())
+        ttk.Entry(top, textvariable=self.day, width=14).pack(side="left", padx=6)
+        ttk.Button(top, text="获取官方价格", command=self.fetch_day).pack(side="left")
+        ttk.Button(top, text="导入公示网页", command=self.import_html).pack(side="left", padx=6)
+        ttk.Button(top, text="打开官网", command=lambda: webbrowser.open(CATALOG_URL)).pack(side="right")
+        second = ttk.Frame(self.price_tab)
+        second.pack(fill="x", pady=(12, 4))
+        ttk.Label(second, text="已保存的公示").pack(side="left")
+        self.cached = ttk.Combobox(second, state="readonly", width=14)
+        self.cached.pack(side="left", padx=6)
+        self.cached.bind("<<ComboboxSelected>>", lambda _: self.view_cached())
+        ttk.Button(second, text="用于该送货日", command=self.use_cached).pack(side="left")
+        ttk.Label(second, text="查找商品").pack(side="left", padx=(18, 4))
+        self.search = tk.StringVar()
+        ttk.Entry(second, textvariable=self.search, width=18).pack(side="left")
+        self.search.trace_add("write", lambda *_: self.draw_prices())
+        self.source = tk.StringVar(value="请选择送货日期获取公示，或导入从官网另存的 HTML。")
+        self.source_label = ttk.Label(self.price_tab, textvariable=self.source, foreground="#155f80",
+                                      cursor="hand2", wraplength=950)
+        self.source_label.pack(anchor="w")
+        self.source_label.bind("<Button-1>", lambda _: self.active and webbrowser.open(self.active.url))
+        self.prices = table(self.price_tab, [("name", "商品", 200), ("spec", "规格 / 等级", 290),
+                                            ("unit", "计量单位", 160), ("price", "公示平均价", 150)])
+
+    def delivery_day(self):
+        try:
+            return date.fromisoformat(self.day.get().strip())
+        except ValueError:
+            messagebox.showerror("日期格式", "请按 YYYY-MM-DD 填写送货日期。", parent=self.root)
+
+    def refresh_cache(self):
+        self.cached["values"] = [d.isoformat() for d in self.store.cached_dates()]
+
+    def view_cached(self):
+        if self.cached.get():
+            self.display(self.store.get(date.fromisoformat(self.cached.get())))
+
+    def display(self, bulletin):
+        if bulletin is None:
+            return
+        self.active = bulletin
+        self.cached.set(bulletin.date.isoformat())
+        self.source.set(f"{bulletin.date} 公示　共 {len(bulletin.rows)} 项　·　查看官方原文")
+        self.draw_prices()
+
+    def draw_prices(self):
+        self.prices.delete(*self.prices.get_children())
+        if self.active:
+            query = self.search.get().strip()
+            for item in self.active.rows:
+                if query in item.name + item.spec:
+                    self.prices.insert("", "end", values=(item.name, item.spec, item.unit, str(item.price)))
+
+    def assign(self, day, bulletin):
+        previous = self.by_delivery.get(day)
+        self.by_delivery[day] = bulletin
+        self.refresh_cache()
+        self.display(bulletin)
+        if previous != bulletin:
+            self.review.price_changed(day)
+        self.status.set(f"送货日 {day} 已采用 {bulletin.date} 公示，共 {len(bulletin.rows)} 项。")
+
+    def fetch_day(self):
+        day = self.delivery_day()
+        if day:
+            self.run(f"正在获取 {day} 对应的官方公示…", lambda: self.store.fetch(day),
+                     lambda b: self.assign(day, b),
+                     lambda error: messagebox.showwarning("公示待获取", error + "\n可导入该期官方 HTML 后继续。"))
+
+    def import_html(self):
+        path = filedialog.askopenfilename(title="导入官方价格文章",
+                                          filetypes=[("官网网页", "*.html *.htm"), ("所有文件", "*.*")])
+        if not path:
+            return
+
+        def imported(bulletin):
+            affected = {row.receipt.date for row in self.review.rows if row.receipt.date}
+            for day in affected | set(self.by_delivery):
+                if bulletin.date > day - timedelta(days=1):
+                    continue
+                prior = self.by_delivery.get(day)
+                if prior is not None and prior.date > bulletin.date:
+                    continue
+                current = self.store.cached_for_delivery(day)
+                if prior != current or (prior is None and current is None):
+                    self.by_delivery.pop(day, None)
+                    self.review.price_changed(day)
+                    if current:
+                        self.by_delivery[day] = current
+            self.refresh_cache()
+            self.display(bulletin)
+            self.status.set("公示已保存。选择送货日期后点“用于该送货日”。")
+
+        def missing_source(error):
+            if not any(word in error for word in ("网址", "链接", "来源")):
+                messagebox.showerror("导入未完成", error)
+                return
+            url = simpledialog.askstring("原文链接", error + "\n粘贴该期发改委文章的网址。", parent=self.root)
+            if url:
+                self.run("正在校验公示网页…", lambda: self.store.import_html(path, url.strip()), imported)
+
+        self.run("正在读取公示网页…", lambda: self.store.import_html(path), imported, missing_source)
+
+    def use_cached(self):
+        day = self.delivery_day()
+        if not day or not self.active:
+            return
+        selected = self.active.date
+        gap = selected < day - timedelta(days=1)
+        if gap and not messagebox.askyesno("确认最近一期",
+                f"请核对官方栏目：从 {selected} 之后到送货日前一天均未发布价格吗？\n"
+                "网络访问失败不能作为未发布的依据。", parent=self.root):
+            return
+        try:
+            bulletin = self.store.select_import(day, selected, confirmed_gap=gap)
+            self.assign(day, bulletin)
+        except ValueError as exc:
+            messagebox.showerror("无法采用该期", str(exc))
+
+    def build_settings(self):
+        self.rules = self.settings.get("rules", DEFAULT_RULES)
+        ttk.Label(self.config_tab, text="核价规则").pack(anchor="w")
+        self.rule_list = table(self.config_tab, [("name","规则",250),("mode","计算方式",250),
+                                                 ("value","系数 / 固定价",180)], 10)
+        self.rule_labels = {"ratio":"公示均价 × 系数", "milk":"每 100 毫升", "fixed":"固定上限", "contract":"园方约定价"}
+        self.show_rules()
+        self.rule_list.bind("<Double-1>", lambda _: self.change_rule())
+        ttk.Button(self.config_tab, text="修改所选规则", command=self.change_rule).pack(anchor="w")
+        line = ttk.Frame(self.config_tab)
+        line.pack(fill="x", pady=18)
+        self.auto = tk.BooleanVar(value=self.settings.get("auto_update", True))
+        ttk.Checkbutton(line, text="启动时检查更新", variable=self.auto, command=self.toggle_update).pack(side="left")
+        ttk.Button(line, text="检查更新", command=self.manual_check).pack(side="left", padx=10)
+        ttk.Label(line, text=f"当前版本 {VERSION}").pack(side="left")
+
+    def show_rules(self):
+        self.rule_list.delete(*self.rule_list.get_children())
+        for name, rule in self.rules.items():
+            self.rule_list.insert("", "end", iid=name, values=(name, self.rule_labels.get(rule["mode"], rule["mode"]), rule["value"]))
+
+    def change_rule(self):
+        from decimal import Decimal, InvalidOperation
+        sel = self.rule_list.selection()
+        if not sel:
+            return
+        name = sel[0]
+        rule = self.rules[name]
+        if rule["mode"] == "contract":
+            messagebox.showinfo("约定价", "请在每条商品的核对窗口中填入有依据的约定价。")
+            return
+        value = simpledialog.askstring(name, "输入新系数或单位上限，修改后须重新核对已选用此规则的行。",
+                                       initialvalue=str(rule["value"]))
+        if value is None:
+            return
+        try:
+            number = Decimal(value.strip())
+            if not number.is_finite() or number <= 0:
+                raise ValueError
+        except (ValueError, InvalidOperation):
+            messagebox.showerror("数值无效", "请输入大于 0 的有限数值。")
+            return
+        self.rules = {**self.rules, name: {**rule, "value": str(number)}}
+        self.settings["rules"] = self.rules
+        self.save_settings()
+        self.show_rules()
+        self.review.rule_changed(name)
+
+    def toggle_update(self):
+        self.settings["auto_update"] = self.auto.get()
+        self.save_settings()
+
+    def startup_check(self):
+        def check():
+            try:
+                release = check_update(REPOSITORY, VERSION)
+            except Exception:
+                return
+            self.queue.put(("update", None, release))
+        threading.Thread(target=check, daemon=True).start()
+
+    def manual_check(self):
+        self.run("正在检查 GitHub 发布版本…", lambda: check_update(REPOSITORY, VERSION),
+                 lambda r: self.offer_update(r) if r else messagebox.showinfo("检查更新", "当前已是最新版本。"))
+
+    def offer_update(self, release):
+        if self.busy:
+            self.root.after(3000, lambda: self.offer_update(release))
+            return
+        if not messagebox.askyesno("发现新版本", f"下载 {release.version} 更新？安装包将通过 GitHub 加速器下载并验证签名。"):
+            return
+        last = [-1]
+        def progress(n, total):
+            percent = int(n * 100 / total)
+            if percent > last[0]:
+                last[0] = percent
+                self.queue.put(("status", None, f"正在下载 {release.version}　{percent}%"))
+        def ready(path):
+            if messagebox.askyesno("更新已下载", "现在安装并退出？请先导出需要保留的票据结果。"):
+                try:
+                    apply_update(release, path)
+                except Exception as exc:
+                    messagebox.showerror("无法安装更新", str(exc))
+                    return
+                self.root.destroy()
+        self.run("正在下载更新…", lambda: download_update(release, self.home / "updates", progress), ready)
+
+
+def main():
+    root = tk.Tk()
+    try:
+        app_home = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "InvoiceAudit"
+        App(root, app_home)
+        root.mainloop()
+    except Exception as exc:
+        messagebox.showerror("启动失败", str(exc), parent=root)
+        raise
+
+
+if __name__ == "__main__":
+    main()
