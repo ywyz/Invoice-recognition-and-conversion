@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import tkinter as tk
 from dataclasses import dataclass, replace
@@ -14,10 +15,11 @@ from tkinterdnd2 import COPY, REFUSE_DROP
 
 from PIL import Image, ImageOps, ImageTk
 
+from audit_grid import AuditGrid, action_bar
 from deepseek_compare import review_suggestion
 from deepseek_receipt import DeepSeekError, recognize_deepseek
-from ledger import LedgerRow, RetailQuote, evaluate, export_statistics, fruit_rule_for_supplier, infer_rule, recommend, supplier_specific_rule
-from receipt import Receipt, ReceiptItem, photo_date_hint, recognize
+from ledger import Evaluation, LedgerRow, MarketQuote, RetailQuote, evaluate, export_statistics, fruit_rule_for_supplier, infer_rule, recommend, supplier_specific_rule
+from receipt import Receipt, ReceiptItem, number, photo_date_hint, recognize
 
 PHOTO_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 PHOTO_TYPES = [("票据照片", " ".join("*" + ext for ext in PHOTO_SUFFIXES)), ("全部文件", "*.*")]
@@ -27,13 +29,13 @@ class Draft:
     receipt: Receipt
     item: ReceiptItem
     rule: str = ""
-    result: object = None
+    result: Evaluation | None = None
     note: str = ""
     contract: str = ""
     official_name: str = ""
     confirmed: bool = False
     official_url: str = ""
-    retail_quote: RetailQuote | None = None
+    retail_quote: MarketQuote | None = None
     explicit_rule: bool = False
 
 
@@ -49,35 +51,67 @@ def decimal_field(text, title, *, optional=False):
         raise ValueError(f"{title}须为非负数。") from None
 
 
-def checked_evaluation(day, supplier, group, item, rule, rules, official, contract, note, retail_quote=None):
-    if not isinstance(day, date) or not supplier.strip() or group not in ("学生", "教职工"):
-        raise ValueError("请补全送货日期、供应商和分表。")
+def field_issue(day, supplier, group, item, rule, rules, contract, note, result):
+    missing = []
+    if not isinstance(day, date) or day == date.min:
+        missing.append("送货日期")
+    if not supplier.strip():
+        missing.append("供应商")
+    if group not in ("学生", "教职工"):
+        missing.append("学生或教职工分表")
+    if missing:
+        return "请补全" + "、".join(missing) + "。"
     if not item.name.strip() or not item.unit.strip() or rule not in rules:
-        raise ValueError("请补全商品名称、单位和核价规则。")
-    if item.quantity is None or not item.quantity.is_finite() or item.quantity <= 0:
-        raise ValueError("票面数量须大于 0。")
+        return "请补全商品名称、单位和核价规则。"
+    if number(item.quantity) is None or number(item.quantity) <= 0:
+        return "票面数量须大于 0。"
     mode = rules[rule]["mode"]
     if mode == "retail" and supplier_specific_rule(rule) and (expected := fruit_rule_for_supplier(supplier)) and rule != expected:
-        raise ValueError(f"供应商与所选水果规则不符，请使用“{expected}”。")
+        return f"供应商与所选水果规则不符，请使用“{expected}”。"
     for value, label in ((item.price, "票面结算单价"), (item.amount, "票面金额"), (item.reference, "票载参考价")):
-        if value is not None and (not value.is_finite() or value < 0):
-            raise ValueError(f"{label}须为非负数。")
+        if value is not None and (number(value) is None or number(value) < 0):
+            return f"{label}须为非负数。"
     if mode == "receipt" and item.amount is None:
-        raise ValueError("按票面金额结算时须填写票面金额。")
-    if mode != "receipt" and item.price is None:
-        raise ValueError("请填写票面结算单价。")
+        return "按票面金额结算时须填写票面金额。"
+    if result.price is None:
+        return "请填写票面结算单价。"
     if mode == "contract" and contract is not None and not note.strip():
-        raise ValueError("使用约定价时请在备注中写明依据。")
+        return "使用约定价时请在备注中写明依据。"
+    if result.retail_quote and not result.retail_quote.compatible_with(item.unit):
+        return f"{result.retail_quote.source}市场价与票面单位无法换算，请核对计价单位。"
+    return ""
+
+
+def assess_fields(day, supplier, group, item, rule, rules, official, contract, note, retail_quote=None):
+    mode = rules.get(rule, {}).get("mode")
     result = evaluate(item, supplier, rule, rules, market_price=official if mode == "ratio" else None,
                       contract_price=contract, retail_quote=retail_quote)
-    if mode == "retail" and retail_quote and result.market_price is None:
-        raise ValueError("大润发优鲜市场价与票面单位无法换算，请核对计价单位。")
+    issue = field_issue(day, supplier, group, item, rule, rules, contract, note, result)
+    return result, issue
+
+
+def checked_evaluation(day, supplier, group, item, rule, rules, official, contract, note, retail_quote=None):
+    result, issue = assess_fields(day, supplier, group, item, rule, rules, official, contract, note, retail_quote)
+    if issue:
+        raise ValueError(issue)
     return result
 
 
 def amount_mismatch(item):
-    return (item.amount is not None and item.price is not None
-            and (item.quantity * item.price).quantize(Decimal(".01"), rounding=ROUND_HALF_UP) != item.amount)
+    quantity, price, amount = map(number, (item.quantity, item.price, item.amount))
+    return (quantity is not None and price is not None and amount is not None
+            and (quantity * price).quantize(Decimal(".01"), rounding=ROUND_HALF_UP) != amount)
+
+
+def make_market_quote(mode, value, unit, source=None):
+    if not value.strip():
+        return None
+    price = decimal_field(value, "市场价")
+    if mode == "retail":
+        return RetailQuote(price, unit)
+    if mode == "ratio":
+        return MarketQuote(price, unit, (source or "").strip() or "手工市场价")
+    raise ValueError("此规则不使用市场价，请先选择公示比例或水果规则。")
 
 
 def official_label(row):
@@ -89,25 +123,27 @@ class Review:
         self.app, self.parent = app, parent
         self.rows = []
         self.table = table
-        bar = ttk.Frame(parent)
-        bar.pack(fill="x")
-        for label, action in [("本机识别照片", self.add_images), ("DeepSeek 识别照片", self.deepseek_files), ("手工补行", self.add_row),
-                              ("获取本批公示", self.fetch_batch), ("核对所选行", self.edit),
-                              ("导出统计表", self.export)]:
-            ttk.Button(bar, text=label, command=action).pack(side="left", padx=(0, 5))
-        self.tree = table(parent, [("date","送货日期",94),("supplier","供应商",116),
-            ("group","分表",62),("name","品名",130),("qty","数量",54),("unit","单位",48),
-            ("price","送货价",68),("result","达标",54),("state","复核状态",100)])
-        self.tree.configure(selectmode="extended")
-        self.tree.bind("<Double-1>", lambda _: self.edit())
-        tools = ttk.Frame(parent)
-        tools.pack(fill="x")
-        for label, action in [("查看整张原图", self.open_image), ("DeepSeek 复核所选照片", self.deepseek_selected),
-                              ("全选", self.select_all), ("批量核对", self.batch_review),
-                              ("批量删除", self.remove)]:
-            ttk.Button(tools, text=label, command=action).pack(side="left", padx=(0, 5))
-        self.summary = tk.StringVar(value="可选择照片或直接将照片拖入窗口，识别后的行可双击核对。")
+        action_bar(parent, [("本机识别照片", self.add_images), ("DeepSeek 识别照片", self.deepseek_files),
+                            ("手工补行", self.add_row), ("获取本批公示", self.fetch_batch),
+                            ("导出统计表", self.export)], self.toolbar_action)
+        self.grid = AuditGrid(self, parent)
+        self.tree = self.grid.tree
+        action_bar(parent, [("查看整张原图", self.open_image), ("DeepSeek 复核所选照片", self.deepseek_selected),
+                            ("获取当前行市价", self.fetch_current_price), ("全选", self.select_all),
+                            ("批量核对", self.batch_review), ("批量删除", self.remove)], self.toolbar_action)
+        self.summary = tk.StringVar(value="可选择或拖入照片。双击单元格可修改，点击行右侧“核对”可查看原图。")
         ttk.Label(parent, textvariable=self.summary).pack(anchor="w", pady=8)
+
+    def toolbar_action(self, action):
+        # A valid pending cell must reach the model before an action reads the selection.
+        selected = self.tree.selection()
+        focused = self.tree.focus()
+        if not self.grid.commit():
+            return
+        if len(selected) > 1:
+            self.tree.selection_set(selected)
+            self.tree.focus(focused)
+        action()
 
     def selected(self):
         sel = self.tree.selection()
@@ -117,20 +153,22 @@ class Review:
         return int(sel[0]) if sel else None
 
     def refresh(self, index=None):
-        self.tree.delete(*self.tree.get_children())
-        for i, row in enumerate(self.rows):
-            r, p = row.receipt, row.item
-            self.tree.insert("", "end", iid=str(i), values=(r.date or "", r.supplier, r.group, p.name,
-                "" if p.quantity is None else str(p.quantity), p.unit, "" if p.price is None else str(p.price),
-                row.result.status if row.result else "", "已核对" if row.confirmed else "需核对"))
-        if index is not None and index < len(self.rows):
-            self.tree.selection_set(str(index))
-            self.tree.see(str(index))
-        checked = [row.result for row in self.rows if row.confirmed and row.result]
-        excess = sum((r.excess for r in checked if r.excess is not None), Decimal(0))
-        pending = sum(r.excess is None for r in checked)
-        self.summary.set(f"共 {len(self.rows)} 行，票面已核对 {len(checked)} 行。"
-                         f"已核价部分超额合计 {excess:,.2f} 元，另有 {pending} 行已核对票面、待核价。")
+        bulletins, previews = {}, []
+        excess = Decimal(0)
+        pending = confirmed = confirmed_pending = 0
+        for row in self.rows:
+            displayed, reason = self.preview_line(row, bulletins=bulletins)
+            bulletin = bulletins.get(row.receipt.date) or self.app.by_delivery.get(row.receipt.date)
+            previews.append((row, displayed, reason, bulletin))
+            confirmed += row.confirmed
+            if reason or displayed.result.excess is None:
+                pending += 1
+                confirmed_pending += row.confirmed
+            else:
+                excess += displayed.result.excess
+        self.grid.render(previews, index)
+        self.summary.set(f"共 {len(self.rows)} 行，已人工核对 {confirmed} 行。可核价明细试算超额合计 {excess:,.2f} 元。"
+                         f"待核价 {pending} 行，其中 {confirmed_pending} 行已核对票面、待核价。")
 
     def append(self, receipt):
         for item in receipt.items or [ReceiptItem(line_no=1)]:
@@ -148,6 +186,8 @@ class Review:
         files = [path for path in paths if path.suffix.lower() in PHOTO_SUFFIXES and path.is_file()]
         if not files:
             self.app.status.set("请拖入 JPG、PNG、BMP 或 WebP 格式的票据照片。")
+            return REFUSE_DROP
+        if not self.grid.commit():
             return REFUSE_DROP
         # End the native drop operation before opening any modal dialogs.
         self.app.root.after(0, self.import_dropped, files)
@@ -262,6 +302,7 @@ class Review:
         def render(_=None):
             ready.clear()
             preview.delete(*preview.get_children())
+            bulletins = {}
             for i in indices:
                 draft = self.rows[i]
                 rule = draft.rule or infer_rule(draft.item.name, draft.receipt.supplier)
@@ -269,7 +310,7 @@ class Review:
                     rule = rule_box.get()
                 label = total = excess = ""
                 try:
-                    reviewed = self.batch_line(draft, rule, explicit=rule_box.get() != per_row)
+                    reviewed = self.batch_line(draft, rule, explicit=rule_box.get() != per_row, bulletins=bulletins)
                     ready[i] = reviewed
                     label, total, excess = reviewed.official_name, reviewed.result.total, reviewed.result.excess
                     if reviewed.retail_quote:
@@ -283,37 +324,174 @@ class Review:
         rule_box.bind("<<ComboboxSelected>>", render)
         render()
 
-    def batch_line(self, draft, rule, *, explicit=False):
+    def _official_for(self, draft, mode, bulletins):
         receipt, item = draft.receipt, draft.item
-        official = bulletin = None
-        if self.app.rules.get(rule, {}).get("mode") == "ratio" and receipt.date:
-            bulletin = self.app.by_delivery.get(receipt.date) or self.app.store.cached_for_delivery(receipt.date)
-            if bulletin:
-                official = next((b for b in bulletin.rows if official_label(b) == draft.official_name), None)
-                if official is None:
-                    candidates = recommend(item.name, item.spec, item.reference, bulletin.rows,
-                                           reference_unit=item.reference_unit or item.unit)
-                    if len(candidates) > 1:
-                        raise ValueError("有多个公示候选，请单独选定。")
-                    official = next(iter(candidates), None)
-        contract = decimal_field(draft.contract, "约定价", optional=True)
-        result = checked_evaluation(receipt.date, receipt.supplier, receipt.group, item, rule, self.app.rules,
-                                    official, contract, draft.note, draft.retail_quote)
-        if amount_mismatch(item):
-            raise ValueError("数量 × 单价与票面金额不同，请单独核对。")
-        if result.excess is None:
-            if self.app.rules[rule]["mode"] == "retail" and not draft.retail_quote:
-                raise ValueError("请单独录入大润发优鲜市场价。")
-            raise ValueError("核价依据不足，请单独核对。")
+        day = receipt.date
+        if mode != "ratio" or (draft.retail_quote and draft.retail_quote.applies_to(mode)):
+            return None, None, ""
+        if not isinstance(day, date) or day == date.min:
+            return None, None, "请补全送货日期。"
+        if day not in bulletins:
+            try:
+                bulletins[day] = self.app.by_delivery.get(day) or self.app.store.cached_for_delivery(day)
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                bulletins[day] = None
+                return None, None, f"无法读取 {day} 对应的公示：{exc}"
+        bulletin = bulletins[day]
+        if bulletin is None:
+            return None, None, f"送货日 {day} 缺少公示或手工市场价。"
+        if draft.official_name:
+            official = next((b for b in bulletin.rows if official_label(b) == draft.official_name), None)
+            return bulletin, official, "" if official else "上次选择的公示品种已变更，请重新核对。"
+        candidates = recommend(item.name, item.spec, item.reference, bulletin.rows,
+                               reference_unit=item.reference_unit or item.unit)
+        if len(candidates) == 1:
+            return bulletin, candidates[0], ""
+        if candidates:
+            return bulletin, None, "有多个公示候选，请单独选定。"
+        return bulletin, None, "未匹配到公示品种，请选定品种或填写市场价。"
+
+    def _assess_draft(self, draft, rule, bulletins):
+        receipt, item = draft.receipt, draft.item
+        mode = self.app.rules.get(rule, {}).get("mode")
+        bulletin, official, basis_issue = self._official_for(draft, mode, bulletins)
+        contract, contract_issue = None, ""
+        if mode == "contract":
+            try:
+                contract = decimal_field(draft.contract, "约定价", optional=True)
+            except ValueError as exc:
+                contract_issue = str(exc)
+        try:
+            result, issue = assess_fields(receipt.date, receipt.supplier, receipt.group, item, rule, self.app.rules,
+                                          official, contract, draft.note, draft.retail_quote)
+            mismatch = amount_mismatch(item)
+        except (InvalidOperation, OverflowError):
+            result = Evaluation(rule, item.unit, None, None, None, None, None, "待核", None, None, None)
+            issue, mismatch = "票面数值超出可计算范围，请核对。", False
+        if mismatch:
+            issue = "数量 × 单价与票面金额不同，请单独核对。"
+        issue = issue or contract_issue or basis_issue
+        if not issue and result.excess is None:
+            issue = self._missing_basis(mode)
+        if issue:
+            amount = number(item.amount)
+            total = result.total
+            if amount is not None and amount >= 0:
+                total = amount
+            if mismatch:
+                total = None
+            result = replace(result, status="待核", total=total, difference=None, excess=None)
+        url = bulletin.url if official and result.market_price is not None else ""
         return replace(draft, rule=rule, result=result, official_name=official_label(official) if official else "",
-                       official_url=bulletin.url if bulletin and result.market_price is not None else "",
-                       retail_quote=result.retail_quote, confirmed=True,
+                       official_url=url, retail_quote=result.retail_quote), issue
+
+    @staticmethod
+    def _missing_basis(mode):
+        return {"retail": "请录入大润发优鲜市场价。", "milk": "请核对每个计价单位的牛奶容量。",
+                "contract": "请填写约定价和依据。", "fixed": "请核对固定上限及票面单位。",
+                "ratio": "请核对市场价、计价单位及核价系数。"}.get(mode, "核价依据不足，请单独核对。")
+
+    def preview_line(self, draft, *, bulletins=None):
+        """Compute a display row without editing the receipt or granting human confirmation."""
+        rule = draft.rule or infer_rule(draft.item.name, draft.receipt.supplier)
+        if draft.confirmed and draft.result is not None:
+            mode = self.app.rules.get(rule, {}).get("mode")
+            return draft, self._missing_basis(mode) if draft.result.excess is None else ""
+        return self._assess_draft(draft, rule, {} if bulletins is None else bulletins)
+
+    def batch_line(self, draft, rule, *, explicit=False, bulletins=None):
+        display, reason = self._assess_draft(draft, rule, {} if bulletins is None else bulletins)
+        if reason:
+            raise ValueError(reason)
+        return replace(display, confirmed=True,
                        explicit_rule=explicit or (rule == draft.rule and draft.explicit_rule))
 
     def open_image(self):
         i = self.selected()
         if i is not None and self.rows[i].receipt.source:
             os.startfile(self.rows[i].receipt.source)
+
+    def update_header(self, receipt, day, supplier, group, number):
+        previous = receipt.date, receipt.supplier, receipt.group, receipt.number
+        if previous == (day, supplier, group, number):
+            return
+        supplier_changed = supplier != receipt.supplier
+        basis_changed = supplier_changed or day != receipt.date
+        receipt.identity_history = receipt.prior_headers_for(supplier, number)
+        receipt.date, receipt.supplier, receipt.group, receipt.number = day, supplier, group, number
+        for row in self.rows:
+            if row.receipt is not receipt:
+                continue
+            row.confirmed, row.result, row.official_url = False, None, ""
+            if basis_changed:
+                row.retail_quote, row.official_name = None, ""
+            if supplier_changed:
+                row.contract = ""
+                if not row.explicit_rule or supplier_specific_rule(row.rule):
+                    row.rule = infer_rule(row.item.name, supplier)
+                    row.explicit_rule = False
+
+    def apply_inline_edit(self, index, field, value, *, unit=None, source=None):
+        """Commit one list cell; receipt header fields are shared by all its items."""
+        if self.app.busy:
+            raise ValueError("请等待当前任务完成后再修改明细。")
+        row = self.rows[index]
+        receipt, item = row.receipt, row.item
+        value = value.strip()
+        if field in ("date", "supplier", "group", "number"):
+            header = {key: getattr(receipt, key) for key in ("date", "supplier", "group", "number")}
+            if field == "date":
+                try:
+                    value = date.fromisoformat(value) if value else None
+                    if value == date.min:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError("请按 YYYY-MM-DD 填写送货日期。") from None
+            if field == "group" and value not in ("", "学生", "教职工"):
+                raise ValueError("请选择学生或教职工，尚不确定可留空。")
+            header[field] = value
+            self.update_header(receipt, header["date"], header["supplier"], header["group"], header["number"])
+            self.refresh(index)
+            return
+        numeric = {"quantity":"数量", "price":"送货单价", "amount":"票面金额", "reference":"票载参考价"}
+        if field in numeric or field in ("name", "spec", "unit", "reference_unit"):
+            if field in numeric:
+                value = decimal_field(value, numeric[field], optional=True)
+                if field == "quantity" and value is not None and value <= 0:
+                    raise ValueError("数量须大于 0。")
+            if getattr(item, field) == value:
+                return
+            setattr(item, field, value)
+            if field in ("name", "spec", "unit"):
+                row.retail_quote, row.contract = None, ""
+                if field == "name" and not row.explicit_rule:
+                    row.rule = infer_rule(item.name, receipt.supplier)
+            if field in ("name", "spec", "unit", "reference", "reference_unit"):
+                row.official_name = ""
+        elif field == "market_price":
+            mode = self.app.rules.get(row.rule or infer_rule(item.name, receipt.supplier), {}).get("mode")
+            quote = make_market_quote(mode, value, unit or ("元/" + item.unit if item.unit else "元/斤"), source)
+            if quote and item.unit and not quote.compatible_with(item.unit):
+                raise ValueError("市场价单位与票面单位无法换算，请核对计价单位。")
+            if quote == row.retail_quote:
+                return
+            row.retail_quote, row.official_name = quote, ""
+        elif field == "rule":
+            if value not in self.app.rules:
+                raise ValueError("请从列表中选择核价规则。")
+            if row.rule != value:
+                row.retail_quote, row.official_name, row.contract = None, "", ""
+            row.rule, row.explicit_rule = value, True
+        elif field in ("contract", "note"):
+            if field == "contract":
+                decimal_field(value, "约定价", optional=True)
+            if getattr(row, field) == value:
+                return
+            setattr(row, field, value)
+        else:
+            raise ValueError("此列不支持直接修改。")
+        row.confirmed, row.result, row.official_url = False, None, ""
+        self.refresh(index)
 
     def deepseek_files(self):
         files = filedialog.askopenfilenames(title="选择要用 DeepSeek 识别的照片，可多选", filetypes=PHOTO_TYPES)
@@ -420,6 +598,8 @@ class Review:
     def price_changed(self, day):
         for row in self.rows:
             if row.receipt.date == day and self.app.rules.get(row.rule, {}).get("mode") == "ratio":
+                if row.retail_quote and row.retail_quote.applies_to("ratio"):
+                    continue
                 row.confirmed = False
                 row.result = None
                 row.official_url = ""
@@ -463,23 +643,87 @@ class Review:
     def edit(self):
         i = self.selected()
         if i is not None:
-            Editor(self, i)
+            self.edit_index(i)
+
+    def edit_index(self, index):
+        self.tree.selection_set(str(index))
+        self.tree.focus(str(index))
+        Editor(self, index)
+
+    def fetch_current_price(self):
+        if not self.grid.commit():
+            return
+        index = self.selected()
+        if index is None:
+            self.app.status.set("请先选择要获取市场价的明细。")
+            return
+        draft = self.rows[index]
+        rule = draft.rule or infer_rule(draft.item.name, draft.receipt.supplier)
+        mode = self.app.rules.get(rule, {}).get("mode")
+        if mode == "retail":
+            self.grid.begin_edit(index, "market_price")
+            self.app.status.set("请填写同品种、同规格的大润发优鲜报价和计价单位。")
+            return
+        if mode != "ratio":
+            self.app.status.set(f"“{rule}”按自身规则计算，无需获取市场价。")
+            return
+        day = draft.receipt.date
+        if not day or day == date.min:
+            self.app.status.set("请先在送货日期列填写有效日期。")
+            self.grid.begin_edit(index, "date")
+            return
+        def basis():
+            item = draft.item
+            return (draft.receipt.date, draft.receipt.supplier, draft.rule, item.name, item.spec,
+                    item.unit, item.reference, item.reference_unit, draft.retail_quote, draft.official_name)
+        original_basis = basis()
+
+        def apply(bulletin):
+            self.app.assign(day, bulletin)
+            pos = next((i for i, current in enumerate(self.rows) if current is draft), None)
+            if pos is None or basis() != original_basis:
+                return
+            candidate = replace(draft, retail_quote=None, confirmed=False, result=None)
+            display, reason = self.preview_line(candidate, bulletins={day: bulletin})
+            if display.result.market_price is not None and display.official_url:
+                if draft.retail_quote is not None:
+                    # replace only the original manual quote; preserve the user's current selection
+                    draft.retail_quote = draft.result = None
+                    draft.official_name = draft.official_url = ""
+                    draft.confirmed = False
+                self.app.status.set(f"已匹配 {bulletin.date} 公示：{display.official_name}")
+            else:
+                self.app.status.set(f"{bulletin.date} 公示已就绪。{reason} 可点击行右侧“核对”选择品种。")
+            self.refresh()
+
+        try:
+            cached = self.app.by_delivery.get(day) or self.app.store.cached_for_delivery(day)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            self.app.status.set(f"无法读取送货日 {day} 的公示缓存：{exc}")
+            return
+        if cached is not None:
+            apply(cached)
+        else:
+            self.app.run(f"正在获取送货日 {day} 的官方市场价…", lambda: self.app.store.fetch(day), apply)
 
     def export(self):
-        if not self.rows:
-            return
-        if any(not d.confirmed for d in self.rows):
-            messagebox.showwarning("还有票面明细未核对", "请先双击核对识别字段。缺公示价的行可按“待核”保存。")
+        if not self.rows or not self.grid.commit():
             return
         target = filedialog.asksaveasfilename(title="保存食材价格核查统计表", parent=self.app.root,
             initialfile=f"食材价格核查-{date.today()}.xlsx", defaultextension=".xlsx",
             filetypes=[("Excel 工作簿","*.xlsx")], confirmoverwrite=True)
         if not target:
             return
-        records = [LedgerRow(d.receipt, d.item, d.result, d.note, d.official_url) for d in self.rows]
+        records = []
+        bulletins = {}
+        for draft in self.rows:
+            display_row, reason = self.preview_line(draft, bulletins=bulletins)
+            records.append(LedgerRow(replace(display_row.receipt), replace(display_row.item), display_row.result,
+                                     display_row.note, display_row.official_url, draft.confirmed, reason))
         allow_overwrite = Path(target).exists()
         def display(report):
-            messagebox.showinfo("导出完成", f"已导出 {report.added} 行。\n{target}", parent=self.app.root)
+            messagebox.showinfo("导出完成", f"已导出 {report.added} 行，其中 {report.pending} 行待核。\n{target}",
+                                parent=self.app.root)
         self.app.run("正在生成 Excel 统计表…",
                      lambda: export_statistics(target, records, overwrite=allow_overwrite), display)
 
@@ -577,48 +821,67 @@ class Editor:
         self.choice.bind("<MouseWheel>", scroll_form)
         self.choice.grid(row=len(fields)+1,column=0,columnspan=2,sticky="ew",pady=4)
         retail = ttk.Frame(right)
-        retail.grid(row=len(fields), column=0, columnspan=2, sticky="ew", pady=5)
-        ttk.Label(retail, text="大润发优鲜市场价").pack(side="left")
+        retail.grid(row=len(fields)+2, column=0, columnspan=2, sticky="ew", pady=5)
+        price_label = ttk.Label(retail)
+        price_label.grid(row=0, column=0, sticky="w")
         quote = self.row.retail_quote
         self.fields["retail_price"] = tk.StringVar(value=str(quote.price) if quote else "")
         self.fields["retail_unit"] = tk.StringVar(value=quote.unit if quote else "元/斤")
-        ttk.Entry(retail, width=12, textvariable=self.fields["retail_price"]).pack(side="left", padx=5)
+        ttk.Entry(retail, width=12, textvariable=self.fields["retail_price"]).grid(row=0, column=1, padx=5)
         retail_unit = ttk.Combobox(retail, width=8, textvariable=self.fields["retail_unit"], state="readonly")
         retail_unit.bind("<MouseWheel>", scroll_form)
-        retail_unit.pack(side="left")
+        retail_unit.grid(row=0, column=2, sticky="w")
+        self.fields["market_source"] = tk.StringVar(value=quote.source if quote else "手工市场价")
+        source_label = ttk.Label(retail, text="手填报价来源")
+        source_label.grid(row=1, column=0, sticky="w")
+        source_entry = ttk.Entry(retail, width=22, textvariable=self.fields["market_source"])
+        source_entry.grid(row=1, column=1, columnspan=2, sticky="ew", padx=5)
+        self.choice.bind("<<ComboboxSelected>>", self.clear_manual_quote)
 
         def update_units(*_):
-            units = ["元/斤", "元/公斤"]
+            units = ["元/斤", "元/公斤", "元/克"]
             item_unit = self.value("unit").removeprefix("元/")
             if item_unit and "元/" + item_unit not in units:
                 units.append("元/" + item_unit)
+            if quote and quote.compatible_with(item_unit) and quote.unit not in units:
+                units.append(quote.unit)
             retail_unit["values"] = units
             if self.value("retail_unit") not in units:
-                self.fields["retail_unit"].set("元/斤")
+                self.fields["retail_unit"].set("元/" + item_unit if item_unit else "元/斤")
 
         def update_price_source(*_):
-            if self.app.rules.get(self.value("rule"), {}).get("mode") == "retail":
+            mode = self.app.rules.get(self.value("rule"), {}).get("mode")
+            if mode == "retail":
                 pad.grid_remove()
                 self.choice.grid_remove()
                 retail.grid()
+                price_label.configure(text="大润发优鲜市场价")
+                source_label.grid_remove()
+                source_entry.grid_remove()
             else:
-                retail.grid_remove()
-                self.fields["retail_price"].set("")
                 pad.grid()
                 self.choice.grid()
+                if mode == "ratio":
+                    retail.grid()
+                    price_label.configure(text="手工市场价（留空用公示）")
+                    source_label.grid()
+                    source_entry.grid()
+                else:
+                    retail.grid_remove()
             self.load_options()
 
         update_units()
         self.fields["unit"].trace_add("write", update_units)
         for field in ("date", "supplier", "name", "spec", "unit"):
-            self.fields[field].trace_add("write", lambda *_: self.fields["retail_price"].set(""))
+            self.fields[field].trace_add("write", self.clear_manual_quote)
         self.hint = tk.StringVar()
-        ttk.Label(right,textvariable=self.hint,wraplength=480).grid(row=len(fields)+2,column=0,columnspan=2,sticky="w")
+        ttk.Label(right,textvariable=self.hint,wraplength=480).grid(row=len(fields)+3,column=0,columnspan=2,sticky="w")
         self.explicit_rule = self.row.explicit_rule
         suggesting = False
 
         def rule_selected(*_):
             self.explicit_rule = not suggesting
+            self.clear_manual_quote()
             update_price_source()
 
         def update_suggested_rule(supplier_changed):
@@ -639,7 +902,7 @@ class Editor:
         self.fields["supplier"].trace_add("write", lambda *_: update_suggested_rule(True))
         self.fields["name"].trace_add("write", lambda *_: update_suggested_rule(False))
         update_price_source()
-        if self.bulletin and self.row.official_name:
+        if self.bulletin and self.row.official_name and not quote:
             for official in self.bulletin.rows:
                 if official_label(official) == self.row.official_name:
                     self.set_official(official)
@@ -710,8 +973,13 @@ class Editor:
         pick = self.options and (len(self.options)==1 or bool(self.value("reference")))
         self.choice.set(next(iter(self.options)) if pick else empty)
 
+    def clear_manual_quote(self, *_):
+        self.fields["retail_price"].set("")
+        self.fields["market_source"].set("手工市场价")
+
     def set_official(self, official):
         label = official_label(official)
+        self.clear_manual_quote()
         self.options[label] = official
         self.choice["values"] = ["暂不采用公示品种", *self.options]
         self.choice.set(label)
@@ -796,12 +1064,12 @@ class Editor:
         try:
             if self.source_key != self.match_key():
                 self.load_options()
-                if self.options and self.app.rules.get(self.value("rule"), {}).get("mode") == "ratio":
+                if self.options and self.app.rules.get(self.value("rule"), {}).get("mode") == "ratio" and not self.value("retail_price"):
                     self.preview.set("字段已修改，已重新匹配。请核对公示候选项。")
                     return
             day = date.fromisoformat(self.value("date"))
             supplier, group, name, unit, rule = [self.value(k) for k in ("supplier","group","name","unit","rule")]
-            if self.app.rules.get(rule, {}).get("mode") == "ratio":
+            if self.app.rules.get(rule, {}).get("mode") == "ratio" and not self.value("retail_price"):
                 if self.app.busy:
                     self.preview.set("当前任务进行中，请在完成后核对公示价。")
                     return
@@ -816,12 +1084,12 @@ class Editor:
             official = self.options.get(self.choice.get())
             contract = decimal_field(self.value("contract"),"约定价",optional=True)
             note = self.value("note")
-            quote = None
-            if self.app.rules.get(rule, {}).get("mode") == "retail" and self.value("retail_price"):
-                quote = RetailQuote(decimal_field(self.value("retail_price"), "大润发优鲜市场价"),
-                                    self.value("retail_unit"))
+            quote = make_market_quote(self.app.rules.get(rule, {}).get("mode"), self.value("retail_price"),
+                                      self.value("retail_unit"), self.value("market_source"))
+            if quote:
+                official = None
             ev = checked_evaluation(day, supplier, group, p, rule, self.app.rules, official, contract, note, quote)
-            source = f"大润发优鲜 {ev.market_price} 元/{ev.unit}　" if quote else ""
+            source = f"{quote.source} {ev.market_price} 元/{ev.unit}　" if quote else ""
             self.preview.set(f"{ev.status}　{source}送货 {ev.price}　上限 {ev.limit if ev.limit is not None else '待核'}　"
                              f"合计 {ev.total}　"
                              f"超出 {ev.excess if ev.excess is not None else '待核'}")
@@ -831,25 +1099,7 @@ class Editor:
                 if not messagebox.askyesno("金额不一致","数量 × 单价与票面金额不同。确认已对照原图，仍采用当前数值？",parent=self.win):
                     return
             r = self.row.receipt
-            header = (day,supplier,group,self.value("number"))
-            if header != (r.date,r.supplier,r.group,r.number):
-                supplier_changed = supplier != r.supplier
-                market_changed = (day, supplier) != (r.date, r.supplier)
-                r.identity_history = r.prior_headers_for(supplier, self.value("number"))
-                r.date,r.supplier,r.group,r.number = header
-                for other in self.review.rows:
-                    if other.receipt is r:
-                        other.confirmed=False
-                        other.result=None
-                        other.official_url = ""
-                        if market_changed:
-                            other.retail_quote = None
-                            other.official_name = ""
-                        if supplier_changed:
-                            other.contract = ""
-                            if not other.explicit_rule or supplier_specific_rule(other.rule):
-                                other.rule = infer_rule(other.item.name, supplier)
-                                other.explicit_rule = False
+            self.review.update_header(r, day, supplier, group, self.value("number"))
             label = self.choice.get() if official and self.app.rules[rule]["mode"] == "ratio" else ""
             url = self.bulletin.url if label and ev.market_price is not None else ""
             self.review.rows[self.index] = Draft(r,p,rule,ev,note,self.value("contract"),label,True,url,quote,

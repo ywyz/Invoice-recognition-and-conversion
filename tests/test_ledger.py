@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
@@ -180,7 +181,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(book.sheetnames, ["学生", "教职工"])
         students, staff = book.worksheets
         self.assertEqual(students.freeze_panes, "E4")
-        self.assertEqual(students.auto_filter.ref, "A3:N6")
+        self.assertEqual(students.auto_filter.ref, "A3:Q6")
         self.assertEqual([students[f"A{n}"].value for n in range(4, 7)], [1, 2, 3])
         self.assertEqual([students[f"K{n}"].value for n in range(4, 7)], [6.65, 6.65, 0])
         self.assertIn("G6>=0", students["I6"].value)
@@ -194,8 +195,8 @@ class ExportTests(unittest.TestCase):
         original = out.read_bytes()
         with self.assertRaises(FileExistsError):
             export_statistics(out, [row])
-        with self.assertRaises(ValueError):
-            export_statistics(out, [row, replace(row, receipt=replace(school, group=""))], overwrite=True)
+        with patch.object(Workbook, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            export_statistics(out, [row], overwrite=True)
         self.assertEqual(out.read_bytes(), original)
 
     def test_conflict_confirmed_copy_and_rerun(self):

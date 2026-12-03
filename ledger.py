@@ -287,16 +287,33 @@ def recommend(name, spec, reference, bulletin_rows, unit="斤", *, reference_uni
 
 
 @dataclass(frozen=True)
-class RetailQuote:
+class MarketQuote:
     price: Decimal
     unit: str
+    source: str
 
     def __post_init__(self):
-        if not self.price.is_finite() or self.price <= 0 or not self.unit.startswith("元/") or len(self.unit) < 3:
-            raise ValueError("请输入大于 0 的大润发优鲜市场价，并选择对应的计价单位。")
+        if not self.source.strip():
+            raise ValueError("请填写手工市场价的来源。")
+        if not self.price.is_finite() or self.price <= 0 or not self.unit.startswith("元/") or not self.unit[2:].strip():
+            raise ValueError("请输入大于 0 的市场价，并选择对应的计价单位。")
+
+    def compatible_with(self, unit):
+        return _unit(self.unit)[0] == _unit(unit)[0]
+
+    def applies_to(self, mode):
+        return mode == "ratio"
 
     def description(self):
-        return f"大润发优鲜（手工录入）：{self.price} {self.unit}"
+        return f"{self.source}（手工录入）：{self.price} {self.unit}"
+
+
+@dataclass(frozen=True)
+class RetailQuote(MarketQuote):
+    source: str = field(default="大润发优鲜", init=False)
+
+    def applies_to(self, mode):
+        return mode == "retail"
 
 
 @dataclass(frozen=True)
@@ -312,7 +329,7 @@ class Evaluation:
     total: Decimal | None
     difference: Decimal | None
     excess: Decimal | None
-    retail_quote: RetailQuote | None = None
+    retail_quote: MarketQuote | None = None
 
 
 def _money(value):
@@ -342,20 +359,27 @@ def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=Non
     """Keep the unit limit exact; round only settlement and each positive excess to fen."""
     unit, factor = _unit(item.unit)
     quantity, price = number(item.quantity), number(item.price)
+    amount = number(item.amount)
+    if item.price is None and quantity is not None and quantity > 0 and amount is not None and amount >= 0:
+        implied = _money(amount / quantity)
+        if implied * quantity == amount:
+            price = implied
     quantity = quantity * factor if quantity is not None else None
     price = price / factor if price is not None else None
     rule = rules.get(rule_key, {})
     mode, value = rule.get("mode"), number(rule.get("value"))
-    if mode == "retail":
-        market_price = retail_quote.price if retail_quote else None
-        market_unit = retail_quote.unit if retail_quote else None
+    if retail_quote is not None and not retail_quote.applies_to(mode):
+        retail_quote = None
+    if retail_quote:
+        market_price, market_unit = retail_quote.price, retail_quote.unit
+    elif mode == "retail":
+        market_price = market_unit = None
     elif hasattr(market_price, "unit"):
         market_unit, market_price = market_price.unit, market_price.price
     official_unit, official_factor = _unit(market_unit or unit)
     market = number(market_price)
     market = market / official_factor if market and market > 0 and official_unit == unit else None
     if mode == "receipt":
-        amount = number(item.amount)
         if price is None and amount is not None and quantity is not None and quantity > 0:
             price = amount / quantity
         if (not unit or quantity is None or quantity <= 0 or price is None or price < 0
@@ -385,7 +409,7 @@ def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=Non
     status = "待核" if difference is None else ("×" if difference > 0 else "√")
     return Evaluation(
         rule_key, unit, quantity, price, market, ratio, limit, status, total, difference, excess,
-        retail_quote if mode == "retail" else None,
+        retail_quote,
     )
 
 
@@ -396,6 +420,8 @@ class LedgerRow:
     evaluation: Evaluation
     note: str = ""
     official_url: str = ""
+    confirmed: bool = True
+    pending_reason: str = ""
 
 
 @dataclass
@@ -404,6 +430,7 @@ class ExportReport:
     skipped: int = 0
     replaced: int = 0
     conflicts: list[str] = field(default_factory=list)
+    pending: int = 0
 
 
 _SHEETS = ("学生", "教职工")
@@ -431,7 +458,12 @@ def _day(value):
     if isinstance(value, date):
         return value
     match = re.fullmatch(r"(20\d{2})[./-](\d{1,2})[./-](\d{1,2})", str(value or "").strip())
-    return date(*map(int, match.groups())) if match else None
+    if match:
+        try:
+            return date(*map(int, match.groups()))
+        except ValueError:
+            pass
+    return None
 
 
 def _value(cell, cached):
@@ -545,6 +577,11 @@ def _cap(sheet, n, cached):
     return _value(cell, cached)
 
 
+def _manual_price_note(cell):
+    comment = cell.comment
+    return comment.text if comment and comment.author == "食材核价" and "（手工录入）：" in comment.text else None
+
+
 def _differences(sheet, n, cached, rec):
     e, r = rec.evaluation, rec.receipt
     checks = [
@@ -567,10 +604,9 @@ def _differences(sheet, n, cached, rec):
                 ("市场价", _value(sheet.cell(n, 6), cached), e.market_price),
             ]
         )
-        market_comment = sheet.cell(n, 6).comment
-        old_retail = market_comment.text if market_comment and market_comment.text.startswith("大润发优鲜（手工录入）：") else None
-        if old_retail or e.retail_quote:
-            checks.append(("市场价来源", old_retail, e.retail_quote.description() if e.retail_quote else None))
+        old_quote = _manual_price_note(sheet.cell(n, 6))
+        if old_quote or e.retail_quote:
+            checks.append(("市场价来源", old_quote, e.retail_quote.description() if e.retail_quote else None))
     checks.append(("价格上限", _cap(sheet, n, cached), e.limit))
     total = _value(sheet.cell(n, 11), cached)
     if total is not None:
@@ -639,7 +675,7 @@ def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14):
     market_cell.hyperlink = rec.official_url if e.market_price is not None and e.ratio is not None and not e.retail_quote and rec.official_url else None
     if e.retail_quote:
         market_cell.comment = Comment(e.retail_quote.description(), "食材核价")
-    elif market_cell.comment and market_cell.comment.text.startswith("大润发优鲜（手工录入）："):
+    elif _manual_price_note(market_cell):
         market_cell.comment = None
     if market_cell.hyperlink:
         link_font = copy(market_cell.font)
@@ -704,19 +740,36 @@ def _publish_workbook(book, destination, overwrite):
         Path(temp).unlink(missing_ok=True)
 
 
+def _export_reason(rec):
+    if rec.pending_reason:
+        return rec.pending_reason
+    missing = [label for value, label in (
+        (rec.receipt.group in _SHEETS, "用餐对象"), (_day(rec.receipt.date), "送货日期"),
+        (rec.receipt.supplier.strip(), "供应商"), (rec.item.name.strip(), "品名"),
+    ) if not value]
+    if missing:
+        return "请核对" + "、".join(missing) + "。"
+    return "核价依据不完整。" if rec.evaluation.excess is None else ""
+
+
 def export_statistics(destination, records, *, overwrite=False):
-    """Create a fresh two-sheet ledger with every reviewed line in batch order."""
+    """Export every batch line, preserving unresolved lines and their review state."""
     destination = _output_path(destination, overwrite)
+    records = list(records)
     book = Workbook()
     book.active.title = _SHEETS[0]
     book.create_sheet(_SHEETS[1])
-    widths = (8, 15, 28, 24, 14, 16, 19, 14, 18, 15, 16, 14, 16, 38)
+    if any(rec.receipt.group not in _SHEETS for rec in records):
+        book.create_sheet("待分表")
+    headers = (*_HEADERS, "核对状态", "待核原因", "票面金额")
+    widths = (8, 15, 28, 24, 14, 16, 19, 14, 18, 15, 16, 14, 16, 38, 25, 54, 16)
     header_fill = PatternFill("solid", fgColor="E1E6EB")
     header_font = Font(name="微软雅黑", size=10, bold=True, color="233443")
-    next_rows = dict.fromkeys(_SHEETS, 4)
+    next_rows = dict.fromkeys(book.sheetnames, 4)
+    pending = 0
     try:
         for sheet in book:
-            sheet.merge_cells("A1:N1")
+            sheet.merge_cells("A1:Q1")
             title = sheet["A1"]
             title.value = f"{sheet.title}食材价格核查统计表"
             title.font = Font(name="微软雅黑", size=14, bold=True, color="233443")
@@ -724,7 +777,7 @@ def export_statistics(destination, records, *, overwrite=False):
             sheet.row_dimensions[1].height = 30
             sheet.row_dimensions[2].height = 6
             sheet.row_dimensions[3].height = 28
-            for col, (label, width) in enumerate(zip(_HEADERS, widths), 1):
+            for col, (label, width) in enumerate(zip(headers, widths), 1):
                 cell = sheet.cell(3, col, label)
                 cell.font = header_font
                 cell.fill = header_fill
@@ -739,18 +792,35 @@ def export_statistics(destination, records, *, overwrite=False):
             sheet.sheet_properties.pageSetUpPr.fitToPage = True
 
         for rec in records:
-            _validate_record(rec)
-            group = rec.receipt.group
+            group = rec.receipt.group if rec.receipt.group in _SHEETS else "待分表"
+            sheet = book[group]
             n = next_rows[group]
-            book[group].cell(n, 1, n - 3)
-            _write(book[group], n, rec, metadata_column=4)
+            sheet.cell(n, 1, n - 3)
+            _write(sheet, n, rec, metadata_column=4)
+            reason = _export_reason(rec)
+            if reason:
+                pending += 1
+                status = "已人工核对，待核价" if rec.confirmed else "待核（未人工核对）"
+                if rec.evaluation.limit is None:
+                    sheet.cell(n, 7).value = None
+                sheet.cell(n, 9).value = "待核"
+                sheet.cell(n, 11).value = rec.evaluation.total
+                sheet.cell(n, 12).value = None
+                sheet.cell(n, 13).value = None
+                _write_text(sheet.cell(n, 16), reason)
+                sheet.cell(n, 16).alignment = Alignment(wrap_text=True, vertical="center")
+            else:
+                status = "已人工核对" if rec.confirmed else "自动核价（未人工核对）"
+            sheet.cell(n, 15, status)
+            sheet.cell(n, 17).value = number(rec.item.amount)
+            sheet.cell(n, 17).number_format = "#,##0.00"
             next_rows[group] += 1
         for sheet in book:
-            sheet.auto_filter.ref = f"A3:N{next_rows[sheet.title] - 1}"
+            sheet.auto_filter.ref = f"A3:Q{next_rows[sheet.title] - 1}"
         _publish_workbook(book, destination, overwrite)
     finally:
         book.close()
-    return ExportReport(added=sum(n - 4 for n in next_rows.values()))
+    return ExportReport(added=len(records), pending=pending)
 
 
 def export_workbook(
