@@ -44,13 +44,14 @@ class DeepSeekReceiptTests(unittest.TestCase):
         return recognize_deepseek(self.path, "unit-test-key")
 
     def test_request_and_decimal_fields(self):
+        self.data["items"][0].update(name="＊青*椒＊", spec="3*2袋")
         result = self.call()
         self.assertEqual((result.date, result.group, result.supplier, result.source),
                          (date(2026, 1, 2), "学生", "样例公司", str(self.path.resolve())))
         item = result.items[0]
         self.assertEqual((item.price, item.amount, item.reference, item.reference_unit),
                          (Decimal("1.83"), Decimal("27.45"), Decimal("2.91"), "斤"))
-        self.assertEqual(item.spec, "")
+        self.assertEqual((item.name, item.spec), ("青椒", "3*2袋"))
         self.assertFalse(result.warnings)
         args, kwargs = self.post.call_args
         self.assertEqual(args, ("https://api.deepseek.com/chat/completions",))

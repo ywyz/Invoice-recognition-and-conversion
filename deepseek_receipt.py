@@ -13,7 +13,7 @@ from pathlib import Path
 import requests
 from PIL import Image, ImageOps
 
-from receipt import Receipt, ReceiptItem
+from receipt import Receipt, ReceiptItem, clean_item_name
 
 MODEL = "deepseek-flash"
 ENDPOINT = "https://api.deepseek.com/chat/completions"
@@ -104,7 +104,7 @@ def _parse(content: str, path: Path) -> Receipt:
         if not isinstance(row, dict):
             raise DeepSeekError(f"DeepSeek 返回的第 {index} 行明细格式无效。")
         item = ReceiptItem(
-            line_no=index, name=_text(row.get("name")), spec=_text(row.get("spec")),
+            line_no=index, name=clean_item_name(_text(row.get("name"))), spec=_text(row.get("spec")),
             unit=_text(row.get("unit")), reference_unit=_text(row.get("reference_unit")),
         )
         for field, label in (("quantity", "数量"), ("price", "结算单价"), ("amount", "行金额"), ("reference", "折前参考价")):

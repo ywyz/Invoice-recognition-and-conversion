@@ -51,7 +51,7 @@ try {
     }
     if ($Stage -ne 'Package') {
         New-Item -ItemType Directory -Force $build | Out-Null
-        Invoke-Checked $Python @('-c', 'import sys, app, rapidocr_onnxruntime, playwright.sync_api; assert sys.maxsize > 2**32')
+        Invoke-Checked $Python @('-c', 'import sys, app, win32crypt, rapidocr_onnxruntime, playwright.sync_api; assert sys.maxsize > 2**32')
         $versionTuple = ($version -replace '\.', ', ') + ', 0'
         $versionFile = Join-Path $build 'windows-version.txt'
         @"
@@ -75,7 +75,9 @@ VSVersionInfo(
     }
     $runtimeDir = Join-Path $appDir '_internal'
     foreach ($file in @('playwright\driver\node.exe', 'playwright\driver\package\cli.js',
-            'onnxruntime\capi\onnxruntime.dll', 'onnxruntime\capi\onnxruntime_providers_shared.dll')) {
+            'onnxruntime\capi\onnxruntime.dll', 'onnxruntime\capi\onnxruntime_providers_shared.dll',
+            'tkinterdnd2\tkdnd\win-x64\pkgIndex.tcl', 'tkinterdnd2\tkdnd\win-x64\libtkdnd2.10.3.dll',
+            'win32\win32crypt.pyd')) {
         if (-not (Test-Path -LiteralPath (Join-Path $runtimeDir $file) -PathType Leaf)) {
             throw "Missing bundled runtime file: $file"
         }

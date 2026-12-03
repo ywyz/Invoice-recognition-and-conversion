@@ -9,7 +9,7 @@ from pathlib import Path
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
 
-from ledger import DEFAULT_RULES, LedgerRow, evaluate, export_workbook, infer_rule, recommend
+from ledger import DEFAULT_RULES, FACE_VALUE_RULE, LedgerRow, evaluate, export_statistics, export_workbook, infer_rule, recommend
 from prices import PriceRow
 from receipt import Receipt, ReceiptItem
 
@@ -122,6 +122,38 @@ class ExportTests(unittest.TestCase):
         self.receipt = Receipt(date(2026, 11, 17), "福汇经贸", "教职工", "invoice-123")
         item = food("草鸡蛋", "14", "6.87")
         self.row = LedgerRow(self.receipt, item, evaluate(item, "福汇", "蛋类", DEFAULT_RULES, "8.19"))
+
+    def test_builtin_ledger_keeps_all_lines_manual_notes_and_face_settlements(self):
+        school = Receipt(date(2026, 12, 3), "食堂供应商", "学生")
+        item = replace(food("面包", "3", "2.22", "袋"), amount=D("6.65"))
+        row = LedgerRow(school, item, evaluate(item, school.supplier, FACE_VALUE_RULE, DEFAULT_RULES), "=手工备注")
+        free = replace(item, amount=D(0), price=D(0))
+        free_row = LedgerRow(school, free, evaluate(free, school.supplier, FACE_VALUE_RULE, DEFAULT_RULES))
+        out = self.root / "全新统计表.xlsx"
+        report = export_statistics(out, [row, row, free_row, self.row])
+        self.assertEqual(report.added, 4)
+        book = load_workbook(out)
+        self.addCleanup(book.close)
+        self.assertEqual(book.sheetnames, ["学生", "教职工"])
+        students, staff = book.worksheets
+        self.assertEqual(students.freeze_panes, "E4")
+        self.assertEqual(students.auto_filter.ref, "A3:N6")
+        self.assertEqual([students[f"A{n}"].value for n in range(4, 7)], [1, 2, 3])
+        self.assertEqual([students[f"K{n}"].value for n in range(4, 7)], [6.65, 6.65, 0])
+        self.assertIn("G6>=0", students["I6"].value)
+        self.assertIn("G6>=0", students["M6"].value)
+        self.assertIn("H6", students["G6"].value)
+        self.assertEqual((students["N4"].value, students["N4"].data_type), ("=手工备注", "s"))
+        self.assertIsNone(students["N4"].comment)
+        self.assertIsNone(staff["N4"].value)
+        self.assertEqual((staff["A4"].value, staff["D4"].value), (1, "草鸡蛋"))
+        self.assertIn("E4*F4", staff["G4"].value)
+        original = out.read_bytes()
+        with self.assertRaises(FileExistsError):
+            export_statistics(out, [row])
+        with self.assertRaises(ValueError):
+            export_statistics(out, [row, replace(row, receipt=replace(school, group=""))], overwrite=True)
+        self.assertEqual(out.read_bytes(), original)
 
     def test_conflict_confirmed_copy_and_rerun(self):
         out = self.root / "审计.xlsx"

@@ -14,8 +14,9 @@ def fixture(names=("胡萝卜", "带皮蒜头")):
     original = Receipt(date(2026, 11, 17), "甲供应商", "学生", "原单号", source="example.jpg")
     original.items = [ReceiptItem(name, "斤", Decimal(3), Decimal("2.50"), Decimal("7.50"), line_no=i)
                       for i, name in enumerate(names, 1)]
-    return [Draft(original, item, rule="蔬菜", result=object(), note="手工依据｜公示 旧品种",
-                  official_name="旧品种", confirmed=True) for item in original.items]
+    return [Draft(original, item, rule="蔬菜", result=object(), note="手工依据｜公示另见采购记录",
+                  official_name="旧品种", confirmed=True, official_url="https://fgw.nantong.gov.cn/old")
+            for item in original.items]
 
 
 def suggestion(drafts, items, **header):
@@ -59,7 +60,8 @@ class CompareTests(unittest.TestCase):
         self.assertEqual([row.field for row in actions], ["date"])
         after = apply_differences(drafts, ai, actions, matched)
         self.assertTrue(all(d.receipt.date == new_date and not d.confirmed and d.result is None for d in after))
-        self.assertTrue(all(d.official_name == "" and d.note == "手工依据" for d in after))
+        self.assertTrue(all(d.official_name == "" and d.official_url == "" and d.note == drafts[0].note
+                            for d in after))
         self.assertEqual(drafts[0].receipt.date, date(2026, 11, 17))
 
     def test_duplicate_names_and_unrelated_rows_never_auto_overlay(self):

@@ -145,10 +145,10 @@ def apply_differences(drafts, ai: Receipt, choices, matches):
         receipt.items.append(item)
         changes = {"receipt": receipt, "item": item}
         if fields or updates:
-            changes.update(result=None, confirmed=False)
+            changes.update(result=None, confirmed=False, official_url="")
             if ("date" in updates or "supplier" in updates or
                     {"name", "spec", "unit", "reference", "reference_unit"}.intersection(fields)):
-                changes.update(official_name="", note=draft.note.split("｜公示", 1)[0])
+                changes.update(official_name="")
             if "supplier" in updates or {"name", "spec", "unit"}.intersection(fields):
                 changes.update(rule="", contract="")
         output.append(replace(draft, **changes))

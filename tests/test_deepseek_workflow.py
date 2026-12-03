@@ -1,6 +1,8 @@
 """Exercise both DeepSeek desktop entry points with synthetic images and a mock HTTP service."""
 
 import json
+import os
+import sys
 import tempfile
 import threading
 import time
@@ -13,8 +15,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from app import App
+from app import App, read_settings
 from ledger import DEFAULT_RULES, evaluate
+from receipt import Receipt
 
 
 def descendants(widget):
@@ -90,6 +93,72 @@ class DeepSeekWorkflowTests(unittest.TestCase):
         self.post.assert_not_called()
         self.assertFalse(self.app.busy)
         self.assertFalse(self.review.rows)
+
+    @unittest.skipUnless(sys.platform == "win32", "Uses Windows OLE file drop")
+    def test_drop_on_table_chooses_remembers_and_routes_photos(self):
+        files = [self.photo("票 据一.png"), self.photo("票据二.PNG")]
+        dropped = tuple(Path(f).as_posix() for f in files + [files[0], str(self.app.settings_file)])
+        widget = str(self.review.tree)
+        def drop():
+            tkcall = self.root.tk.call
+            tkcall("tkdnd::olednd::HandleDragEnter", widget, ("CF_HDROP",), ("copy",), "", 0, 0, (15,))
+            self.assertEqual(tkcall("tkdnd::olednd::HandleDrop", widget, "", 0, 0, "CF_HDROP", dropped), "copy")
+            self.root.update()
+
+        def select_local():
+            for window in self.root.winfo_children():
+                if isinstance(window, tk.Toplevel) and window.title() == "选择拖入照片的默认识别方式":
+                    self.click("本机识别", window)
+                    return
+            self.root.after(10, select_local)
+        self.root.after(20, select_local)
+        timeout = self.root.after(3000, lambda: self.root.grab_current() and self.root.grab_current().destroy())
+        with patch("review.recognize", side_effect=lambda f: Receipt(source=f)) as local:
+            drop()
+            self.finish()
+            self.assertEqual([c.args[0] for c in local.call_args_list], files)
+        self.root.after_cancel(timeout)
+        self.assertEqual(read_settings(self.app.settings_file)["drop_mode"], "local")
+        self.post.assert_not_called()
+        # Switch the persisted setting, then decline the cloud confirmation on the next drop.
+        radio = next(w for w in descendants(self.root) if isinstance(w, ttk.Radiobutton)
+                     and w.cget("text") == "DeepSeek 识别")
+        radio.invoke()
+        self.assertEqual(read_settings(self.app.settings_file)["drop_mode"], "deepseek")
+        self.ask.return_value = False
+        drop()
+        self.ask.assert_called_once()
+        self.post.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Uses Windows user data protection")
+    def test_stored_key_survives_reload_and_can_be_cleared(self):
+        key = "synthetic-persistence-test"
+        self.enterContext(patch.dict(os.environ, {"DEEPSEEK_API_KEY": "synthetic-env-test"}))
+        ask = self.enterContext(patch("tkinter.simpledialog.askstring", return_value=key))
+        self.assertTrue(self.app.configure_deepseek())
+        self.assertNotIn(key.encode(), self.app.key_file.read_bytes())
+        self.assertNotIn(key, self.app.settings_file.read_text(encoding="utf8"))
+        self.app.deepseek_key = ""
+        self.app.load_deepseek_key()
+        self.assertEqual(self.app.deepseek_key, key)
+        ask.return_value = None
+        self.assertFalse(self.app.configure_deepseek())
+        self.assertEqual(self.app.deepseek_key, key)
+        ask.return_value = ""
+        self.assertTrue(self.app.configure_deepseek())
+        self.assertFalse(self.app.key_file.exists())
+        self.assertEqual(self.app.deepseek_key, "synthetic-env-test")
+
+    @unittest.skipUnless(sys.platform == "win32", "Uses Windows user data protection")
+    def test_unreadable_saved_key_allows_replacement(self):
+        self.app.key_file.write_bytes(b"invalid encrypted test blob")
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            self.app.load_deepseek_key()
+            self.assertFalse(self.app.deepseek_key)
+            self.assertIn("无法读取", self.app.deepseek_key_state())
+            with patch("tkinter.simpledialog.askstring", return_value="replacement-test-key"):
+                self.assertTrue(self.app.configure_deepseek())
+            self.assertEqual(self.app.deepseek_key, "replacement-test-key")
 
     def test_one_upload_per_photo_and_only_reviewed_changes_apply(self):
         a, b = self.photo("one.png"), self.photo("two.png")

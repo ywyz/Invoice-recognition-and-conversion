@@ -10,7 +10,10 @@ import webbrowser
 from datetime import date, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinterdnd2 import DND_FILES, TkinterDnD
 
+from credentials import load_key, save_key
+from appearance import apply_theme
 from ledger import DEFAULT_RULES
 from prices import CATALOG_URL, PriceStore
 from review import Review
@@ -46,7 +49,8 @@ class App:
         self.home.mkdir(parents=True, exist_ok=True)
         self.settings_file = self.home / "settings.json"
         self.settings = read_settings(self.settings_file)
-        self.deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        self.key_file = self.home / "deepseek-key.dpapi"
+        self.load_deepseek_key()
         self.store = PriceStore(self.home / "prices")
         self.by_delivery = {}
         self.active = None
@@ -56,6 +60,8 @@ class App:
         root.geometry("1100x750")
         root.minsize(850, 600)
         root.option_add("*Font", "{Microsoft YaHei UI} 10")
+        self.night = tk.BooleanVar(root, value=self.settings.get("night_mode", False))
+        apply_theme(root, self.night.get())
         outer = ttk.Frame(root, padding=12)
         outer.pack(fill="both", expand=True)
         self.tabs = ttk.Notebook(outer)
@@ -67,10 +73,17 @@ class App:
                            (self.config_tab, "规则与更新")]:
             self.tabs.add(tab, text=title)
         self.status = tk.StringVar(value="就绪")
-        ttk.Label(outer, textvariable=self.status, wraplength=990).pack(fill="x", pady=(6, 0))
+        footer = ttk.Frame(outer)
+        footer.pack(fill="x", pady=(6, 0))
+        ttk.Checkbutton(footer, text="夜间模式", variable=self.night,
+                        command=self.change_theme).pack(side="right", padx=(8, 0))
+        ttk.Label(footer, textvariable=self.status, wraplength=745).pack(side="left", fill="x", expand=True)
         self.build_prices()
         self.review = Review(self, self.audit_tab, table)
         self.build_settings()
+        TkinterDnD.require(root)
+        outer.drop_target_register(DND_FILES)
+        outer.dnd_bind("<<Drop>>", self.review.drop_images)
         self.refresh_cache()
         self.root.after(100, self.poll)
         if self.settings.get("auto_update", True):
@@ -80,6 +93,11 @@ class App:
         temporary = self.settings_file.with_suffix(".tmp")
         temporary.write_text(json.dumps(self.settings, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(temporary, self.settings_file)
+
+    def change_theme(self):
+        apply_theme(self.root, self.night.get())
+        self.settings["night_mode"] = self.night.get()
+        self.save_settings()
 
     def run(self, title, work, done, on_error=None):
         if self.busy:
@@ -147,7 +165,7 @@ class App:
         ttk.Entry(second, textvariable=self.search, width=18).pack(side="left")
         self.search.trace_add("write", lambda *_: self.draw_prices())
         self.source = tk.StringVar(value="请选择送货日期获取公示，或导入从官网另存的 HTML。")
-        self.source_label = ttk.Label(self.price_tab, textvariable=self.source, foreground="#155f80",
+        self.source_label = ttk.Label(self.price_tab, textvariable=self.source, style="Link.TLabel",
                                       cursor="hand2", wraplength=950)
         self.source_label.pack(anchor="w")
         self.source_label.bind("<Button-1>", lambda _: self.active and webbrowser.open(self.active.url))
@@ -250,11 +268,12 @@ class App:
             messagebox.showerror("无法采用该期", str(exc))
 
     def build_settings(self):
-        self.rules = self.settings.get("rules", DEFAULT_RULES)
+        self.rules = {**DEFAULT_RULES, **self.settings.get("rules", {})}
         ttk.Label(self.config_tab, text="核价规则").pack(anchor="w")
         self.rule_list = table(self.config_tab, [("name","规则",250),("mode","计算方式",250),
                                                  ("value","系数 / 固定价",180)], 10)
-        self.rule_labels = {"ratio":"公示均价 × 系数", "milk":"每 100 毫升", "fixed":"固定上限", "contract":"园方约定价"}
+        self.rule_labels = {"ratio":"公示均价 × 系数", "milk":"每 100 毫升", "fixed":"固定上限",
+                            "contract":"园方约定价", "receipt":"按票面金额结算"}
         self.show_rules()
         self.rule_list.bind("<Double-1>", lambda _: self.change_rule())
         ttk.Button(self.config_tab, text="修改所选规则", command=self.change_rule).pack(anchor="w")
@@ -263,6 +282,13 @@ class App:
         ttk.Button(credentials, text="设置 DeepSeek API Key", command=self.configure_deepseek).pack(side="left")
         self.key_state = tk.StringVar(value=self.deepseek_key_state())
         ttk.Label(credentials, textvariable=self.key_state).pack(side="left", padx=10)
+        drop_options = ttk.Frame(self.config_tab)
+        drop_options.pack(fill="x", pady=(10, 0))
+        ttk.Label(drop_options, text="拖入照片默认使用").pack(side="left")
+        self.drop_mode = tk.StringVar(value=self.settings.get("drop_mode", ""))
+        for mode, label in [("local", "本机识别"), ("deepseek", "DeepSeek 识别")]:
+            ttk.Radiobutton(drop_options, text=label, variable=self.drop_mode, value=mode,
+                            command=self.save_drop_mode).pack(side="left", padx=6)
         line = ttk.Frame(self.config_tab)
         line.pack(fill="x", pady=18)
         self.auto = tk.BooleanVar(value=self.settings.get("auto_update", True))
@@ -270,16 +296,38 @@ class App:
         ttk.Button(line, text="检查更新", command=self.manual_check).pack(side="left", padx=10)
         ttk.Label(line, text=f"当前版本 {VERSION}").pack(side="left")
 
+    def save_drop_mode(self):
+        self.settings["drop_mode"] = self.drop_mode.get()
+        self.save_settings()
+
+    def load_deepseek_key(self):
+        try:
+            saved = load_key(self.key_file)
+            self.key_notice = "密钥已保存在此 Windows 账户" if saved else ""
+        except (OSError, ValueError):
+            saved = ""
+            self.key_notice = "已保存的密钥无法读取，可重新设置"
+        self.deepseek_key = saved or os.getenv("DEEPSEEK_API_KEY", "").strip()
+
     def deepseek_key_state(self):
-        return "当前会话已配置密钥" if self.deepseek_key else "首次识别时可输入密钥"
+        if self.key_notice:
+            return self.key_notice
+        return "使用环境变量中的密钥" if self.deepseek_key else "首次识别时可输入密钥"
 
     def configure_deepseek(self):
         value = simpledialog.askstring("DeepSeek API Key",
-            "输入 DeepSeek 开放平台 API Key，仅在本次运行中使用。留空可清除当前会话密钥。",
+            "输入 DeepSeek 开放平台 API Key，将加密保存到当前 Windows 账户。\n"
+            "留空并确定可清除已保存的密钥。清除后仍可使用 DEEPSEEK_API_KEY 环境变量。",
             show="*", parent=self.root)
         if value is None:
             return False
-        self.deepseek_key = value.strip()
+        try:
+            save_key(self.key_file, value.strip())
+        except (OSError, ValueError):
+            messagebox.showerror("无法保存密钥", "请检查当前账户是否可访问应用数据目录和 Windows 数据保护服务。",
+                                 parent=self.root)
+            return False
+        self.load_deepseek_key()
         self.key_state.set(self.deepseek_key_state())
         return bool(self.deepseek_key)
 
@@ -295,6 +343,9 @@ class App:
             return
         name = sel[0]
         rule = self.rules[name]
+        if rule["mode"] == "receipt":
+            messagebox.showinfo("票面金额100%", "无约定价商品可在明细中选用此固定规则，按票面金额全额结算。")
+            return
         if rule["mode"] == "contract":
             messagebox.showinfo("约定价", "请在每条商品的核对窗口中填入有依据的约定价。")
             return

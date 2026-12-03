@@ -12,7 +12,7 @@ class ReceiptColumns(unittest.TestCase):
     def draft(self, customer, signature=False):
         # Synthetic columns only, including the footer of the next overlapping sheet.
         labels = ["商品名", "单位", "数量", "市场/官网价格", "折扣率", "结算单价", "结算金额"]
-        row = ["*黄瓜", "斤", "10", "4.21", "0.63", "2.65", "26.50"]
+        row = ["*黄＊瓜*", "斤", "10", "4.21", "0.63", "2.65", "26.50"]
         tokens = [
             tok(65, 11, "润思达配送单"),
             tok(100, 30, customer),

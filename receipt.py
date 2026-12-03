@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import re
 from dataclasses import dataclass, field
 from datetime import date
@@ -10,6 +9,10 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import lru_cache
 from pathlib import Path
 from statistics import median
+
+
+def clean_item_name(name):
+    return name.replace("*", "").replace("＊", "").strip()
 
 
 @dataclass
@@ -211,7 +214,7 @@ def parse_tokens(tokens: list[Token], source="") -> Receipt:
                 (t for t in row if t.x < anchor.x and re.fullmatch(r"\d{5,}[\u4e00-\u9fff]+", t.text)),
                 None,
             )
-        name_text = re.sub(r"^[*＊\s\d]+", "", name.text) if name else ""
+        name_text = re.sub(r"^[\s\d]+", "", clean_item_name(name.text)) if name else ""
         if name_text == "士豆":
             name_text = "土豆"
             result.warnings.append(f"第 {idx + 1} 行将“士豆”识别为常用品名“土豆”，请对照原图。")
@@ -278,56 +281,6 @@ def _engine():
     from rapidocr_onnxruntime import RapidOCR
 
     return RapidOCR(intra_op_num_threads=3, inter_op_num_threads=1, det_limit_side_len=1700)
-
-
-def _cloud_boxes(path, api_key, secret_key):
-    import requests
-
-    if not api_key or not secret_key:
-        raise ValueError("云端识别需要百度 API Key 和 Secret Key。")
-    # The caller chooses cloud explicitly for each image.
-    auth = requests.post(
-        "https://aip.baidubce.com/oauth/2.0/token",
-        data={"grant_type": "client_credentials", "client_id": api_key, "client_secret": secret_key},
-        timeout=25,
-    )
-    auth.raise_for_status()
-    token = auth.json().get("access_token")
-    if not token:
-        raise ValueError("百度鉴权失败，请检查密钥。")
-    from PIL import Image, ImageOps
-    import io
-
-    with Image.open(path) as original:
-        im = ImageOps.exif_transpose(original).convert("RGB")
-        if im.height > im.width:
-            im = im.transpose(Image.Transpose.ROTATE_90)
-        im.thumbnail((2800, 2800))
-        output = io.BytesIO()
-        im.save(output, format="JPEG", quality=95)
-    response = requests.post(
-        "https://aip.baidubce.com/rest/2.0/ocr/v1/accurate",
-        params={"access_token": token},
-        data={
-            "image": base64.b64encode(output.getvalue()),
-            "vertexes_location": "true",
-            "probability": "true",
-            "detect_direction": "true",
-        },
-        timeout=90,
-    )
-    if not response.ok:
-        raise RuntimeError(f"百度云端识别请求失败（HTTP {response.status_code}）")
-    data = response.json()
-    if "words_result" not in data:
-        raise RuntimeError(f"百度云端识别失败：{data.get('error_msg', '未知错误')}")
-    boxes = []
-    for entry in data["words_result"]:
-        rect = entry["location"]
-        x, y, w, h = (rect[k] for k in ("left", "top", "width", "height"))
-        box = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
-        boxes.append((box, entry["words"], entry.get("probability", {}).get("average", 1)))
-    return boxes, im.size
 
 
 def _score(receipt):
@@ -405,18 +358,8 @@ def _refine(image, tokens, draft):
     return draft
 
 
-def recognize(path, *, backend="local", api_key="", secret_key="") -> Receipt:
+def recognize(path) -> Receipt:
     path = Path(path).resolve()
-    if backend in ("baidu", "cloud"):
-        boxes, (width, height) = _cloud_boxes(path, api_key, secret_key)
-        drafts = []
-        for _ in range(4):
-            drafts.append(parse_tokens(tokens_from_boxes(boxes), path))
-            boxes = [([(y, width - x) for x, y in box], t, c) for box, t, c in boxes]
-            width, height = height, width
-        return max(drafts, key=_score)
-    if backend != "local":
-        raise ValueError("未知识别方式。")
     import numpy as np
     from PIL import Image, ImageOps
 

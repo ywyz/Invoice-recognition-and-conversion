@@ -1,4 +1,4 @@
-"""Compare reviewed receipt lines and export them into a copy of the school template."""
+"""Evaluate reviewed receipt lines and export school audit workbooks."""
 
 from __future__ import annotations
 
@@ -13,13 +13,15 @@ from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from receipt import Receipt, ReceiptItem, number
 
 
+FACE_VALUE_RULE = "票面金额100%"
 DEFAULT_RULES = {
     name: {"mode": "ratio", "value": value}
     for name, value in [
@@ -44,6 +46,7 @@ DEFAULT_RULES.update(
         "巴沙鱼": {"mode": "fixed", "value": "13.8"},
         "虾仁": {"mode": "fixed", "value": "38"},
         "约定价": {"mode": "contract", "value": ""},
+        FACE_VALUE_RULE: {"mode": "receipt", "value": "100%"},
     }
 )
 
@@ -274,6 +277,15 @@ def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=Non
     market = market / official_factor if market and market > 0 and official_unit == unit else None
     rule = rules.get(rule_key, {})
     mode, value = rule.get("mode"), number(rule.get("value"))
+    if mode == "receipt":
+        amount = number(item.amount)
+        if price is None and amount is not None and quantity is not None and quantity > 0:
+            price = amount / quantity
+        if (not unit or quantity is None or quantity <= 0 or price is None or price < 0
+                or amount is None or amount < 0):
+            return Evaluation(rule_key, unit, quantity, price, None, None, None, "待核", None, None, None)
+        return Evaluation(rule_key, unit, quantity, price, None, None, price, "√", _money(amount),
+                          Decimal(0), Decimal(0))
     ratio = limit = None
     if mode == "ratio" and value and value > 0:
         ratio = value
@@ -305,6 +317,7 @@ class LedgerRow:
     item: ReceiptItem
     evaluation: Evaluation
     note: str = ""
+    official_url: str = ""
 
 
 @dataclass
@@ -438,6 +451,8 @@ def _uses_market(sheet, n):
 
 def _cap(sheet, n, cached):
     cell = sheet.cell(n, 7)
+    if cell.value == _face_limit_formula(n):
+        return _value(sheet.cell(n, 8), cached) if _value(sheet.cell(n, 11), cached) is not None else None
     if _uses_market(sheet, n):
         market = _value(sheet.cell(n, 6), cached)
         if market is None or market <= 0:
@@ -504,15 +519,20 @@ def _write_text(cell, value):
         cell.data_type = "s"
 
 
+def _face_limit_formula(n):
+    return f'=IF(AND(ISNUMBER(H{n}),ISNUMBER(K{n})),H{n},"")'
+
+
 def _formulas(sheet, n, require_market=False):
     extra = f",ISNUMBER(F{n}),F{n}>0" if require_market else ""
-    complete = f"AND(ISNUMBER(H{n}),H{n}>=0,ISNUMBER(G{n}),G{n}>0,ISNUMBER(J{n}),J{n}>0{extra})"
+    limit_check = ">=" if sheet.cell(n, 7).value == _face_limit_formula(n) else ">"
+    complete = f"AND(ISNUMBER(H{n}),H{n}>=0,ISNUMBER(G{n}),G{n}{limit_check}0,ISNUMBER(J{n}),J{n}>0{extra})"
     sheet.cell(n, 9).value = f'=IF({complete},IF(H{n}>G{n},"×","√"),"待核")'
     sheet.cell(n, 12).value = f'=IF(ISNUMBER(G{n}),IF({complete},H{n}-G{n},""),"")'
     sheet.cell(n, 13).value = f'=IF({complete},ROUND(MAX(0,H{n}-G{n})*J{n},2),"")'
 
 
-def _write(sheet, n, rec, identity, photos):
+def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14):
     r, i, e = rec.receipt, rec.item, rec.evaluation
     if not sheet.cell(n, 1).value:
         numbers = (
@@ -532,7 +552,14 @@ def _write(sheet, n, rec, identity, photos):
         _write_text(sheet.cell(n, col), text or None)
     sheet.cell(n, 5).value = e.ratio
     sheet.cell(n, 5).number_format = "0.00%"
-    sheet.cell(n, 6).value = e.market_price
+    market_cell = sheet.cell(n, 6)
+    market_cell.value = e.market_price
+    market_cell.hyperlink = rec.official_url if e.market_price is not None and e.ratio is not None and rec.official_url else None
+    if market_cell.hyperlink:
+        link_font = copy(market_cell.font)
+        link_font.color = "0563C1"
+        link_font.underline = "single"
+        market_cell.font = link_font
     sheet.cell(n, 7).value = (
         f'=IF(AND(ISNUMBER(E{n}),ISNUMBER(F{n}),F{n}>0),E{n}*F{n},"")'
         if e.ratio is not None
@@ -541,6 +568,10 @@ def _write(sheet, n, rec, identity, photos):
     sheet.cell(n, 8).value = e.price
     sheet.cell(n, 10).value = e.quantity
     sheet.cell(n, 11).value = f'=IF(AND(ISNUMBER(H{n}),ISNUMBER(J{n})),ROUND(H{n}*J{n},2),"")'
+    if e.rule_key == FACE_VALUE_RULE:
+        sheet.cell(n, 7).value = _face_limit_formula(n)
+        sheet.cell(n, 11).value = e.total
+    sheet.cell(n, 11).number_format = "#,##0.00"
     for c in (6, 7, 8, 12):
         sheet.cell(n, c).number_format = "0.00####"
     sheet.cell(n, 13).number_format = "#,##0.00"
@@ -551,20 +582,99 @@ def _write(sheet, n, rec, identity, photos):
     if identity:
         comment.append("receipt-line-id: " + identity)
     comment.extend("receipt-photo-line-id: " + key for key in sorted(photos))
-    sheet.cell(n, 14).comment = Comment("\n".join(comment), "食材核价")
+    sheet.cell(n, metadata_column).comment = Comment("\n".join(comment), "食材核价")
+
+
+def _output_path(destination, allow_existing):
+    destination = Path(destination).resolve()
+    if destination.exists() and not allow_existing:
+        raise FileExistsError("输出文件已存在，请选择新文件名。")
+    if destination.suffix.lower() != ".xlsx":
+        raise ValueError("输出文件须使用 .xlsx 扩展名。")
+    return destination
+
+
+def _validate_record(rec):
+    r = rec.receipt
+    if r.group not in _SHEETS or not _day(r.date) or not r.supplier or not rec.item.name:
+        raise ValueError("导出前请核对用餐对象、送货日期、供应商和品名。")
+
+
+def _publish_workbook(book, destination, overwrite):
+    book.calculation.fullCalcOnLoad = True
+    book.calculation.calcMode = "auto"
+    fd, temp = tempfile.mkstemp(suffix=".xlsx", dir=destination.parent)
+    os.close(fd)
+    try:
+        book.save(temp)
+        if overwrite:
+            os.replace(temp, destination)
+        elif os.name == "nt":
+            # A same-volume rename on Windows fails if the destination exists.
+            os.rename(temp, destination)
+        else:
+            os.link(temp, destination)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def export_statistics(destination, records, *, overwrite=False):
+    """Create a fresh two-sheet ledger with every reviewed line in batch order."""
+    destination = _output_path(destination, overwrite)
+    book = Workbook()
+    book.active.title = _SHEETS[0]
+    book.create_sheet(_SHEETS[1])
+    widths = (8, 15, 28, 24, 14, 16, 19, 14, 18, 15, 16, 14, 16, 38)
+    header_fill = PatternFill("solid", fgColor="E1E6EB")
+    header_font = Font(name="微软雅黑", size=10, bold=True, color="233443")
+    next_rows = dict.fromkeys(_SHEETS, 4)
+    try:
+        for sheet in book:
+            sheet.merge_cells("A1:N1")
+            title = sheet["A1"]
+            title.value = f"{sheet.title}食材价格核查统计表"
+            title.font = Font(name="微软雅黑", size=14, bold=True, color="233443")
+            title.alignment = Alignment(horizontal="center", vertical="center")
+            sheet.row_dimensions[1].height = 30
+            sheet.row_dimensions[2].height = 6
+            sheet.row_dimensions[3].height = 28
+            for col, (label, width) in enumerate(zip(_HEADERS, widths), 1):
+                cell = sheet.cell(3, col, label)
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                sheet.column_dimensions[cell.column_letter].width = width
+            sheet.freeze_panes = "E4"
+            sheet.print_title_rows = "1:3"
+            sheet.page_setup.orientation = "landscape"
+            sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+            sheet.page_setup.fitToWidth = 1
+            sheet.page_setup.fitToHeight = 0
+            sheet.sheet_properties.pageSetUpPr.fitToPage = True
+
+        for rec in records:
+            _validate_record(rec)
+            group = rec.receipt.group
+            n = next_rows[group]
+            book[group].cell(n, 1, n - 3)
+            _write(book[group], n, rec, metadata_column=4)
+            next_rows[group] += 1
+        for sheet in book:
+            sheet.auto_filter.ref = f"A3:N{next_rows[sheet.title] - 1}"
+        _publish_workbook(book, destination, overwrite)
+    finally:
+        book.close()
+    return ExportReport(added=sum(n - 4 for n in next_rows.values()))
 
 
 def export_workbook(
     source, destination, records, replace_conflicts=False, *, dry_run=False, overwrite=False
 ):
-    """Publish a complete new workbook atomically. Historical conflicts require opt-in."""
-    source, destination = Path(source).resolve(), Path(destination).resolve()
+    """Copy an existing workbook, resolving historical conflicts only on request."""
+    source = Path(source).resolve()
+    destination = _output_path(destination, dry_run or overwrite)
     if destination == source:
         raise ValueError("请选择与原表不同的输出文件。")
-    if destination.exists() and not (dry_run or overwrite):
-        raise FileExistsError("输出文件已存在，请选择新文件名。")
-    if destination.suffix.lower() != ".xlsx":
-        raise ValueError("输出文件须使用 .xlsx 扩展名。")
     book = load_workbook(source)
     cached = load_workbook(source, data_only=True)
     report = ExportReport()
@@ -579,8 +689,7 @@ def export_workbook(
                     raise ValueError(f"{title}表 {get_column_letter(c)}3 与模板表头不符。")
         for rec in records:
             r = rec.receipt
-            if r.group not in _SHEETS or not _day(r.date) or not r.supplier or not rec.item.name:
-                raise ValueError("导出前请核对用餐对象、送货日期、供应商和品名。")
+            _validate_record(rec)
             identity, photo, aliases = _identities(rec, photo_hashes)
             photos = {photo} if photo else set()
             places, ambiguous = _locations(book, rec, identity, photo, aliases)
@@ -634,21 +743,7 @@ def export_workbook(
                     sheet.cell(n, 13).data_type == "n" and sheet.cell(n, 13).value is not None
                 ):
                     _formulas(sheet, n, require_market=_uses_market(sheet, n))
-        book.calculation.fullCalcOnLoad = True
-        book.calculation.calcMode = "auto"
-        fd, temp = tempfile.mkstemp(suffix=".xlsx", dir=destination.parent)
-        os.close(fd)
-        try:
-            book.save(temp)
-            if overwrite:
-                os.replace(temp, destination)
-            elif os.name == "nt":
-                # A same-volume rename on Windows fails if the destination exists.
-                os.rename(temp, destination)
-            else:
-                os.link(temp, destination)
-        finally:
-            Path(temp).unlink(missing_ok=True)
+        _publish_workbook(book, destination, overwrite)
     finally:
         cached.close()
         book.close()

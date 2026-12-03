@@ -6,19 +6,21 @@ import threading
 import tkinter as tk
 from dataclasses import dataclass, replace
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
+from tkinterdnd2 import COPY, REFUSE_DROP
 
 from PIL import Image, ImageOps, ImageTk
 
 from deepseek_compare import review_suggestion
 from deepseek_receipt import DeepSeekError, recognize_deepseek
-from ledger import LedgerRow, evaluate, export_workbook, infer_rule, recommend
+from ledger import LedgerRow, evaluate, export_statistics, infer_rule, recommend
 from receipt import Receipt, ReceiptItem, recognize
 
-PHOTO_TYPES = [("票据照片", "*.jpg *.jpeg *.png *.bmp *.webp"), ("全部文件", "*.*")]
+PHOTO_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+PHOTO_TYPES = [("票据照片", " ".join("*" + ext for ext in PHOTO_SUFFIXES)), ("全部文件", "*.*")]
 
 @dataclass
 class Draft:
@@ -30,6 +32,7 @@ class Draft:
     contract: str = ""
     official_name: str = ""
     confirmed: bool = False
+    official_url: str = ""
 
 
 def decimal_field(text, title, *, optional=False):
@@ -44,15 +47,46 @@ def decimal_field(text, title, *, optional=False):
         raise ValueError(f"{title}须为非负数。") from None
 
 
+def checked_evaluation(day, supplier, group, item, rule, rules, official, contract, note):
+    if not isinstance(day, date) or not supplier.strip() or group not in ("学生", "教职工"):
+        raise ValueError("请补全送货日期、供应商和分表。")
+    if not item.name.strip() or not item.unit.strip() or rule not in rules:
+        raise ValueError("请补全商品名称、单位和核价规则。")
+    if item.quantity is None or not item.quantity.is_finite() or item.quantity <= 0:
+        raise ValueError("票面数量须大于 0。")
+    mode = rules[rule]["mode"]
+    for value, label in ((item.price, "票面结算单价"), (item.amount, "票面金额"), (item.reference, "票载参考价")):
+        if value is not None and (not value.is_finite() or value < 0):
+            raise ValueError(f"{label}须为非负数。")
+    if mode == "receipt" and item.amount is None:
+        raise ValueError("按票面金额结算时须填写票面金额。")
+    if mode != "receipt" and item.price is None:
+        raise ValueError("请填写票面结算单价。")
+    if mode == "contract" and contract is not None and not note.strip():
+        raise ValueError("使用约定价时请在备注中写明依据。")
+    return evaluate(item, supplier, rule, rules, market_price=official if mode == "ratio" else None,
+                    contract_price=contract)
+
+
+def amount_mismatch(item):
+    return (item.amount is not None and item.price is not None
+            and (item.quantity * item.price).quantize(Decimal(".01"), rounding=ROUND_HALF_UP) != item.amount)
+
+
+def official_label(row):
+    return f"{row.name}　{row.spec}　{row.price} {row.unit}"
+
+
 class Review:
     def __init__(self, app, parent, table):
         self.app, self.parent = app, parent
         self.rows = []
+        self.table = table
         bar = ttk.Frame(parent)
         bar.pack(fill="x")
         for label, action in [("本机识别照片", self.add_images), ("DeepSeek 识别照片", self.deepseek_files), ("手工补行", self.add_row),
                               ("获取本批公示", self.fetch_batch), ("核对所选行", self.edit),
-                              ("导出统计表副本", self.export)]:
+                              ("导出统计表", self.export)]:
             ttk.Button(bar, text=label, command=action).pack(side="left", padx=(0, 5))
         self.tree = table(parent, [("date","送货日期",94),("supplier","供应商",116),
             ("group","分表",62),("name","品名",130),("qty","数量",54),("unit","单位",48),
@@ -62,10 +96,10 @@ class Review:
         tools = ttk.Frame(parent)
         tools.pack(fill="x")
         for label, action in [("查看整张原图", self.open_image), ("DeepSeek 复核所选照片", self.deepseek_selected),
-                              ("百度重识别当前照片", self.cloud),
-                              ("移除所选行", self.remove)]:
+                              ("全选", self.select_all), ("批量核对", self.batch_review),
+                              ("批量删除", self.remove)]:
             ttk.Button(tools, text=label, command=action).pack(side="left", padx=(0, 5))
-        self.summary = tk.StringVar(value="请选择一批照片。识别后的行可双击核对。")
+        self.summary = tk.StringVar(value="可选择照片或直接将照片拖入窗口，识别后的行可双击核对。")
         ttk.Label(parent, textvariable=self.summary).pack(anchor="w", pady=8)
 
     def selected(self):
@@ -98,8 +132,53 @@ class Review:
     def add_images(self):
         files = filedialog.askopenfilenames(title="选择送货单、销售单或出库单照片",
                  filetypes=PHOTO_TYPES)
+        self.local_files(files)
+
+    def drop_images(self, event):
+        if self.app.busy or self.app.root.grab_current() is not None:
+            return REFUSE_DROP
+        paths = (Path(name) for name in self.app.root.tk.splitlist(event.data))
+        files = [path for path in paths if path.suffix.lower() in PHOTO_SUFFIXES and path.is_file()]
+        if not files:
+            self.app.status.set("请拖入 JPG、PNG、BMP 或 WebP 格式的票据照片。")
+            return REFUSE_DROP
+        # End the native drop operation before opening any modal dialogs.
+        self.app.root.after(0, self.import_dropped, files)
+        return COPY
+
+    def import_dropped(self, files):
+        if self.app.busy or self.app.root.grab_current() is not None:
+            return
+        mode = self.app.drop_mode.get()
+        if mode not in ("local", "deepseek"):
+            window = tk.Toplevel(self.app.root)
+            window.title("选择拖入照片的默认识别方式")
+            window.transient(self.app.root)
+            window.grab_set()
+            ttk.Label(window, text="以后拖入的照片将使用此方式，可在“规则与更新”修改。",
+                      padding=12).pack()
+            buttons = ttk.Frame(window, padding=(12, 0, 12, 12))
+            buttons.pack()
+            def choose(value):
+                self.app.drop_mode.set(value)
+                self.app.save_drop_mode()
+                window.destroy()
+            ttk.Button(buttons, text="本机识别", command=lambda: choose("local")).pack(side="left", padx=4)
+            ttk.Button(buttons, text="DeepSeek 识别", command=lambda: choose("deepseek")).pack(side="left", padx=4)
+            ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left", padx=4)
+            window.wait_window()
+            mode = self.app.drop_mode.get()
+        if mode in ("local", "deepseek"):
+            self.app.tabs.select(self.app.audit_tab)
+            if mode == "deepseek":
+                self.deepseek_batch(files)
+            else:
+                self.local_files(files)
+
+    def local_files(self, files):
         existing = {r.receipt.source for r in self.rows}
-        files = [str(Path(f).resolve()) for f in files if str(Path(f).resolve()) not in existing]
+        paths = dict.fromkeys(str(Path(f).resolve()) for f in files)
+        files = [p for p in paths if p not in existing]
         if not files:
             return
         def work():
@@ -125,11 +204,99 @@ class Review:
         self.refresh(len(self.rows) - 1)
         self.edit()
 
+    def select_all(self):
+        self.tree.selection_set(self.tree.get_children())
+
     def remove(self):
-        i = self.selected()
-        if i is not None and messagebox.askyesno("移除明细", "从当前批次移除这一行？原图和 Excel 文件会保留。"):
-            self.rows.pop(i)
+        indices = sorted(map(int, self.tree.selection()), reverse=True)
+        if indices and messagebox.askyesno("批量删除", f"从当前批次删除所选的 {len(indices)} 行？",
+                                             parent=self.app.root):
+            for index in indices:
+                self.rows.pop(index)
             self.refresh()
+
+    def batch_review(self):
+        indices = sorted(map(int, self.tree.selection()))
+        if not indices:
+            messagebox.showinfo("批量核对", "请选择要核对的明细。", parent=self.app.root)
+            return
+        if self.app.busy:
+            messagebox.showinfo("任务进行中", self.app.status.get(), parent=self.app.root)
+            return
+        dialog = tk.Toplevel(self.app.root)
+        dialog.title(f"批量核对 · 已选 {len(indices)} 行")
+        dialog.transient(self.app.root)
+        dialog.grab_set()
+        body = ttk.Frame(dialog, padding=10)
+        body.pack(fill="both", expand=True)
+        bar = ttk.Frame(body)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="所选行的核价规则").pack(side="left")
+        per_row = "沿用各行规则"
+        rule_box = ttk.Combobox(bar, values=(per_row, *self.app.rules), state="readonly")
+        rule_box.set(per_row)
+        rule_box.pack(side="left", padx=6)
+        preview = self.table(body, [("line","行",40), ("name","票面品名",125), ("rule","规则",110),
+            ("official","公示品种",175), ("total","合计",75), ("excess","超额",75), ("state","核对结果",235)])
+        status = tk.StringVar(dialog)
+        footer = ttk.Frame(body)
+        footer.pack(fill="x")
+        ttk.Label(footer, textvariable=status).pack(side="left")
+        ready = {}
+        def confirm():
+            for index, draft in ready.items():
+                self.rows[index] = draft
+            dialog.destroy()
+            self.refresh()
+            self.tree.selection_set([str(i) for i in indices])
+        accept = ttk.Button(footer, text="确认可核对行", command=confirm)
+        accept.pack(side="right")
+        ttk.Button(footer, text="取消", command=dialog.destroy).pack(side="right", padx=6)
+        def render(_=None):
+            ready.clear()
+            preview.delete(*preview.get_children())
+            for i in indices:
+                draft = self.rows[i]
+                rule = draft.rule or infer_rule(draft.item.name, draft.receipt.supplier)
+                if rule_box.get() != per_row:
+                    rule = rule_box.get()
+                label = total = excess = ""
+                try:
+                    reviewed = self.batch_line(draft, rule)
+                    ready[i] = reviewed
+                    label, total, excess = reviewed.official_name, reviewed.result.total, reviewed.result.excess
+                    state = reviewed.result.status
+                except (ValueError, InvalidOperation) as exc:
+                    state = str(exc)
+                preview.insert("", "end", values=(i + 1, draft.item.name, rule, label, total, excess, state))
+            status.set(f"可确认 {len(ready)} 行，需单独核对 {len(indices) - len(ready)} 行。")
+            accept.configure(state="normal" if ready else "disabled")
+        rule_box.bind("<<ComboboxSelected>>", render)
+        render()
+
+    def batch_line(self, draft, rule):
+        receipt, item = draft.receipt, draft.item
+        official = bulletin = None
+        if self.app.rules.get(rule, {}).get("mode") == "ratio" and receipt.date:
+            bulletin = self.app.by_delivery.get(receipt.date) or self.app.store.cached_for_delivery(receipt.date)
+            if bulletin:
+                official = next((b for b in bulletin.rows if official_label(b) == draft.official_name), None)
+                if official is None:
+                    candidates = recommend(item.name, item.spec, item.reference, bulletin.rows,
+                                           reference_unit=item.reference_unit or item.unit)
+                    if len(candidates) > 1:
+                        raise ValueError("有多个公示候选，请单独选定。")
+                    official = next(iter(candidates), None)
+        contract = decimal_field(draft.contract, "约定价", optional=True)
+        result = checked_evaluation(receipt.date, receipt.supplier, receipt.group, item, rule, self.app.rules,
+                                    official, contract, draft.note)
+        if amount_mismatch(item):
+            raise ValueError("数量 × 单价与票面金额不同，请单独核对。")
+        if result.excess is None:
+            raise ValueError("核价依据不足，请单独核对。")
+        return replace(draft, rule=rule, result=result, official_name=official_label(official) if official else "",
+                       official_url=bulletin.url if bulletin and result.market_price is not None else "",
+                       confirmed=True)
 
     def open_image(self):
         i = self.selected()
@@ -238,34 +405,12 @@ class Review:
         details.pack(fill="both", expand=True, padx=8)
         ttk.Button(window, text="关闭", command=window.destroy).pack(anchor="e", padx=8, pady=8)
 
-    def cloud(self):
-        i = self.selected()
-        if i is None or not self.rows[i].receipt.source:
-            return
-        r = self.rows[i].receipt
-        if not messagebox.askyesno("使用百度智能云", f"将 {Path(r.source).name} 发往百度 OCR 重新识别？"
-                "\n服务商可能按次收费；成功后本张照片的草稿将由新结果替换。"):
-            return
-        key = os.getenv("BAIDU_OCR_API_KEY") or simpledialog.askstring("百度 OCR", "API Key（仅本次使用）", show="*")
-        if not key:
-            return
-        secret = os.getenv("BAIDU_OCR_SECRET_KEY") or simpledialog.askstring("百度 OCR", "Secret Key（仅本次使用）", show="*")
-        if not secret:
-            return
-        def done(new):
-            if not new.items:
-                messagebox.showwarning("云端未返回商品明细", "已保留本机草稿，请对照照片核对。")
-                return
-            self.rows = [d for d in self.rows if d.receipt.source != r.source]
-            self.append(new)
-            self.refresh()
-        self.app.run("云端识别所选照片…", lambda: recognize(r.source, backend="cloud", api_key=key, secret_key=secret), done)
-
     def price_changed(self, day):
         for row in self.rows:
             if row.receipt.date == day and self.app.rules.get(row.rule, {}).get("mode") == "ratio":
                 row.confirmed = False
                 row.result = None
+                row.official_url = ""
         self.refresh()
 
     def rule_changed(self, rule):
@@ -273,6 +418,7 @@ class Review:
             if row.rule == rule:
                 row.confirmed = False
                 row.result = None
+                row.official_url = ""
         self.refresh()
 
     def fetch_batch(self):
@@ -308,55 +454,17 @@ class Review:
         if any(not d.confirmed for d in self.rows):
             messagebox.showwarning("还有票面明细未核对", "请先双击核对识别字段。缺公示价的行可按“待核”保存。")
             return
-        source = filedialog.askopenfilename(title="选择已有的学生、教职工统计表", filetypes=[("Excel 工作簿","*.xlsx")])
-        if not source:
-            return
-        target = filedialog.asksaveasfilename(title="另存核价结果", initialdir=str(Path(source).parent),
-            initialfile=f"{Path(source).stem}-核查-{date.today()}.xlsx", defaultextension=".xlsx",
+        target = filedialog.asksaveasfilename(title="保存食材价格核查统计表", parent=self.app.root,
+            initialfile=f"食材价格核查-{date.today()}.xlsx", defaultextension=".xlsx",
             filetypes=[("Excel 工作簿","*.xlsx")], confirmoverwrite=True)
         if not target:
             return
-        if Path(source).resolve() == Path(target).resolve():
-            messagebox.showerror("请选择副本文件名", "目标文件与原统计表相同。")
-            return
-        records = [LedgerRow(d.receipt, d.item, d.result, d.note) for d in self.rows]
+        records = [LedgerRow(d.receipt, d.item, d.result, d.note, d.official_url) for d in self.rows]
         allow_overwrite = Path(target).exists()
         def display(report):
-            messagebox.showinfo("导出完成", f"新增 {report.added} 行，重复 {report.skipped} 行，更正 {report.replaced} 行，"
-                                f"保留原记录的差异 {len(report.conflicts)} 项。\n{target}")
-        def write(chosen):
-            self.app.run("正在生成 Excel 副本…", lambda: export_workbook(source, target, records,
-                         replace_conflicts=chosen, overwrite=allow_overwrite), display)
-        def preview(report):
-            if not report.conflicts:
-                write(set())
-                return
-            dialog = tk.Toplevel(self.app.root)
-            dialog.title("核对与原表有差异的记录")
-            dialog.transient(self.app.root)
-            dialog.grab_set()
-            ttk.Label(dialog, text="选择要在副本中更正的记录。未选项目保留原值。", padding=8).pack(anchor="w")
-            frame = ttk.Frame(dialog, padding=8)
-            frame.pack(fill="both", expand=True)
-            choices = tk.Listbox(frame, selectmode="multiple", width=92, height=min(15, len(report.conflicts)),
-                                 exportselection=False)
-            scroll = ttk.Scrollbar(frame, command=choices.yview)
-            horizontal = ttk.Scrollbar(frame, orient="horizontal", command=choices.xview)
-            choices.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
-            frame.columnconfigure(0, weight=1)
-            frame.rowconfigure(0, weight=1)
-            choices.grid(row=0, column=0, sticky="nsew")
-            scroll.grid(row=0, column=1, sticky="ns")
-            horizontal.grid(row=1, column=0, sticky="ew")
-            for msg in report.conflicts:
-                choices.insert("end", msg)
-            def accept():
-                chosen = {choices.get(i) for i in choices.curselection()}
-                dialog.destroy()
-                write(chosen)
-            ttk.Button(dialog, text="按所选项目导出", command=accept).pack(side="right", padx=8, pady=8)
-            ttk.Button(dialog, text="取消", command=dialog.destroy).pack(side="right", pady=8)
-        self.app.run("正在核对 Excel 旧记录…", lambda: export_workbook(source, target, records, dry_run=True), preview)
+            messagebox.showinfo("导出完成", f"已导出 {report.added} 行。\n{target}", parent=self.app.root)
+        self.app.run("正在生成 Excel 统计表…",
+                     lambda: export_statistics(target, records, overwrite=allow_overwrite), display)
 
 
 class Editor:
@@ -368,17 +476,49 @@ class Editor:
         self.win.title(f"核对明细　{p.name or '待补品名'}")
         self.win.transient(self.app.root)
         self.win.grab_set()
-        self.win.geometry("1050x670")
+        width = min(1050, self.win.winfo_screenwidth() - 24)
+        height = min(670, self.win.winfo_screenheight() - 92)
+        self.win.geometry(f"{width}x{height}")
         self.fields = {}
         self.options = {}
         self.source_key = None
         self.picture = None
         pane = ttk.Panedwindow(self.win, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=10)
-        left, right = ttk.Frame(pane), ttk.Frame(pane)
+        left, form_panel = ttk.Frame(pane), ttk.Frame(pane)
         pane.add(left, weight=1)
-        pane.add(right, weight=1)
-        self.canvas = tk.Canvas(left, background="#e9edec", highlightthickness=0, width=420, height=330)
+        pane.add(form_panel, weight=1)
+        viewport = tk.Canvas(form_panel, width=470, highlightthickness=0, yscrollincrement=12)
+        scroll = ttk.Scrollbar(form_panel, orient="vertical", command=viewport.yview)
+        viewport.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        viewport.pack(side="left", fill="both", expand=True)
+        right = ttk.Frame(viewport)
+        form_window = viewport.create_window(0, 0, anchor="nw", window=right)
+        viewport.bind("<Configure>", lambda e: viewport.itemconfigure(form_window, width=e.width))
+        right.bind("<Configure>", lambda _: viewport.configure(scrollregion=viewport.bbox("all")))
+
+        def scroll_form(event):
+            if str(event.widget).startswith(str(viewport)) and event.delta:
+                steps = max(1, abs(event.delta) // 120)
+                viewport.yview_scroll(-steps if event.delta > 0 else steps, "units")
+                return "break"
+
+        def show_focused_field(event):
+            if not str(event.widget).startswith(str(right) + "."):
+                return
+            top = event.widget.winfo_rooty() - right.winfo_rooty()
+            bottom = top + event.widget.winfo_height()
+            visible_top = viewport.canvasy(0)
+            visible_height = viewport.winfo_height()
+            if top < visible_top:
+                viewport.yview_moveto(top / right.winfo_height())
+            elif bottom > visible_top + visible_height:
+                viewport.yview_moveto((bottom - visible_height + 12) / right.winfo_height())
+
+        self.win.bind("<MouseWheel>", scroll_form)
+        self.win.bind("<FocusIn>", show_focused_field)
+        self.canvas = tk.Canvas(left, highlightthickness=0, width=420, height=330)
         self.canvas.pack(fill="both", expand=True)
         if r.source:
             try:
@@ -393,14 +533,14 @@ class Editor:
         if self.picture:
             ttk.Button(actions, text="旋转原图", command=self.rotate).pack(side="left")
             ttk.Button(actions, text="放大查看", command=lambda: os.startfile(r.source)).pack(side="left")
-        ttk.Label(left, text="　".join(r.warnings), foreground="#8c490f", wraplength=410).pack(anchor="w")
+        ttk.Label(left, text="　".join(r.warnings), style="Warning.TLabel", wraplength=410).pack(anchor="w")
         right.columnconfigure(1, weight=1)
         fields = [("date","送货日期",r.date),("supplier","供应商",r.supplier),("group","分表",r.group),
                   ("number","单号",r.number),("name","商品名称",p.name),("spec","规格",p.spec),
                   ("unit","票面单位",p.unit),("quantity","票面数量",p.quantity),("price","票面结算单价",p.price),
                   ("amount","票面金额",p.amount),("reference","票载折前参考价",p.reference),
                   ("reference_unit","参考价单位",p.reference_unit),("rule","核价规则", self.row.rule or infer_rule(p.name,r.supplier)),
-                  ("contract","约定价（重量按斤）",self.row.contract),("note","补充依据或备注",self.row.note.split("｜公示")[0])]
+                  ("contract","约定价（重量按斤）",self.row.contract),("note","补充依据或备注",self.row.note)]
         for n,(key,label,value) in enumerate(fields):
             ttk.Label(right,text=label).grid(row=n,column=0,sticky="w",padx=3,pady=1)
             var = tk.StringVar(value="" if value is None else str(value))
@@ -408,23 +548,27 @@ class Editor:
             options = {"group":("学生","教职工"),"rule":tuple(self.app.rules)}
             if key in options:
                 widget = ttk.Combobox(right,textvariable=var,values=options[key],state="readonly")
+                widget.bind("<MouseWheel>", scroll_form)
             else:
                 widget = ttk.Entry(right,textvariable=var)
             widget.grid(row=n,column=1,sticky="ew",padx=3,pady=1)
         pad = ttk.Frame(right)
         pad.grid(row=len(fields),column=0,columnspan=2,sticky="ew",pady=(5,0))
         ttk.Button(pad,text="匹配公示商品",command=self.load_options).pack(side="left")
-        self.all_rows = tk.BooleanVar()
-        ttk.Checkbutton(pad,text="手工选择其他公示品种",variable=self.all_rows,command=self.load_options).pack(side="left")
+        ttk.Button(pad,text="手工选择其他公示品种",command=self.choose_official).pack(side="left", padx=5)
         self.choice = ttk.Combobox(right,state="readonly")
+        self.choice.bind("<MouseWheel>", scroll_form)
         self.choice.grid(row=len(fields)+1,column=0,columnspan=2,sticky="ew",pady=4)
         self.hint = tk.StringVar()
         ttk.Label(right,textvariable=self.hint,wraplength=480).grid(row=len(fields)+2,column=0,columnspan=2,sticky="w")
         self.load_options()
-        if self.row.official_name in self.options:
-            self.choice.set(self.row.official_name)
+        if self.bulletin and self.row.official_name:
+            for official in self.bulletin.rows:
+                if official_label(official) == self.row.official_name:
+                    self.set_official(official)
+                    break
         bottom = ttk.Frame(self.win,padding=(10,4,10,10))
-        bottom.pack(fill="x")
+        bottom.pack(side="bottom", fill="x", before=pane)
         self.preview = tk.StringVar()
         ttk.Label(bottom,textvariable=self.preview,wraplength=650).pack(side="left",fill="x",expand=True)
         ttk.Button(bottom,text="试算",command=lambda:self.calculate(False)).pack(side="left",padx=4)
@@ -471,50 +615,95 @@ class Editor:
                 ref = None
             items = recommend(self.value("name"), self.value("spec"), ref, self.bulletin.rows,
                               reference_unit=self.value("reference_unit") or self.value("unit"))
-            if self.all_rows.get():
-                items = list(self.bulletin.rows)
             for b in items:
-                self.options[f"{b.name}　{b.spec}　{b.price} {b.unit}"] = b
+                self.options[official_label(b)] = b
             self.hint.set(f"{self.bulletin.date} 公示。请核对商品规格后确认。")
         else:
             self.hint.set("此送货日尚无可用公示。可先按待核登记，或在主界面获取公示。")
         empty = "暂不采用公示品种"
         self.choice["values"] = [empty,*self.options]
-        pick = (self.options and not self.all_rows.get()
-                and (len(self.options)==1 or bool(self.value("reference"))))
+        pick = self.options and (len(self.options)==1 or bool(self.value("reference")))
         self.choice.set(next(iter(self.options)) if pick else empty)
+
+    def set_official(self, official):
+        label = official_label(official)
+        self.options[label] = official
+        self.choice["values"] = ["暂不采用公示品种", *self.options]
+        self.choice.set(label)
+
+    def choose_official(self):
+        if self.source_key != self.match_key():
+            self.load_options()
+        if not self.bulletin:
+            messagebox.showinfo("选择公示品种", self.hint.get(), parent=self.win)
+            return
+        dialog = tk.Toplevel(self.win)
+        dialog.title(f"选择公示品种 · {self.bulletin.date}")
+        dialog.transient(self.win)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=10)
+        frame.pack(fill="both", expand=True)
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="搜索品名、规格或单位").pack(side="left")
+        search = tk.StringVar(dialog)
+        entry = ttk.Entry(bar, textvariable=search)
+        entry.pack(side="left", fill="x", expand=True, padx=(7, 0))
+        tree = self.review.table(frame, [("name","品种",120), ("spec","规格",190),
+                                         ("unit","单位",90), ("price","公示均价",80)])
+        rows = self.bulletin.rows
+        def refresh(*_):
+            terms = search.get().casefold().split()
+            tree.delete(*tree.get_children())
+            for index, row in enumerate(rows):
+                if all(term in official_label(row).casefold() for term in terms):
+                    tree.insert("", "end", iid=str(index), values=(row.name, row.spec, row.unit, row.price))
+            first = tree.get_children()
+            if first:
+                tree.selection_set(first[0])
+        def close():
+            dialog.destroy()
+            self.win.grab_set()
+        def select(_=None):
+            selection = tree.selection()
+            if selection:
+                self.set_official(rows[int(selection[0])])
+                close()
+        footer = ttk.Frame(frame)
+        footer.pack(fill="x")
+        ttk.Button(footer, text="采用所选品种", command=select).pack(side="right")
+        ttk.Button(footer, text="取消", command=close).pack(side="right", padx=6)
+        tree.bind("<Double-1>", select)
+        dialog.bind("<Return>", select)
+        dialog.bind("<Escape>", lambda _: close())
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        search.trace_add("write", refresh)
+        refresh()
+        entry.focus_set()
 
     def calculate(self, commit):
         try:
             if self.source_key != self.match_key():
                 self.load_options()
-                if self.options:
+                if self.options and self.app.rules.get(self.value("rule"), {}).get("mode") == "ratio":
                     self.preview.set("字段已修改，已重新匹配。请核对公示候选项。")
                     return
             day = date.fromisoformat(self.value("date"))
             supplier, group, name, unit, rule = [self.value(k) for k in ("supplier","group","name","unit","rule")]
-            if not supplier or group not in ("学生","教职工") or not name or not unit or rule not in self.app.rules:
-                raise ValueError("请补全供应商、分表、商品名称、单位和核价规则。")
             p = replace(self.row.item,name=name,unit=unit,spec=self.value("spec"),
                         reference_unit=self.value("reference_unit"))
             for k,label in [("price","票面结算单价"),("quantity","票面数量"),("amount","票面金额"),("reference","票载参考价")]:
-                setattr(p,k,decimal_field(self.value(k),label,optional=k in ("amount","reference")))
-            if p.quantity <= 0:
-                raise ValueError("票面数量须大于 0。")
+                setattr(p,k,decimal_field(self.value(k),label,optional=k in ("price","amount","reference")))
             official = self.options.get(self.choice.get())
             contract = decimal_field(self.value("contract"),"约定价",optional=True)
             note = self.value("note")
-            mode = self.app.rules[rule]["mode"]
-            if mode == "contract" and contract is not None and not note:
-                raise ValueError("使用约定价时请在备注中写明依据。")
-            ev = evaluate(p,supplier,rule,self.app.rules,market_price=official if mode=="ratio" else None,
-                          contract_price=contract)
+            ev = checked_evaluation(day, supplier, group, p, rule, self.app.rules, official, contract, note)
             self.preview.set(f"{ev.status}　送货 {ev.price}　上限 {ev.limit if ev.limit is not None else '待核'}　"
+                             f"合计 {ev.total}　"
                              f"超出 {ev.excess if ev.excess is not None else '待核'}")
             if not commit:
                 return
-            from decimal import ROUND_HALF_UP
-            if p.amount is not None and (p.quantity*p.price).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP) != p.amount:
+            if amount_mismatch(p):
                 if not messagebox.askyesno("金额不一致","数量 × 单价与票面金额不同。确认已对照原图，仍采用当前数值？",parent=self.win):
                     return
             r = self.row.receipt
@@ -526,10 +715,10 @@ class Editor:
                     if other.receipt is r:
                         other.confirmed=False
                         other.result=None
-            label = self.choice.get() if official and mode=="ratio" else ""
-            if label:
-                note += f"｜公示 {self.bulletin.date} {official.name} {official.spec} {official.price}{official.unit} {self.bulletin.url}"
-            self.review.rows[self.index] = Draft(r,p,rule,ev,note,self.value("contract"),label,True)
+                        other.official_url = ""
+            label = self.choice.get() if official and self.app.rules[rule]["mode"] == "ratio" else ""
+            url = self.bulletin.url if label and ev.market_price is not None else ""
+            self.review.rows[self.index] = Draft(r,p,rule,ev,note,self.value("contract"),label,True,url)
             self.review.refresh(self.index)
             self.win.destroy()
         except (ValueError,TypeError,InvalidOperation) as exc:

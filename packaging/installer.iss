@@ -28,6 +28,7 @@ Source: "{#BundleDirectory}\*"; DestDir: "{app}"; Flags: ignoreversion recursesu
 
 [Icons]
 Name: "{autoprograms}\食材价格核查"; Filename: "{app}\InvoiceAudit.exe"
+Name: "{autodesktop}\食材价格核查"; Filename: "{app}\InvoiceAudit.exe"; WorkingDir: "{app}"
 
 [Run]
 Filename: "{app}\InvoiceAudit.exe"; Description: "启动食材价格核查"; Flags: nowait postinstall skipifsilent
