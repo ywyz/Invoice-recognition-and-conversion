@@ -48,6 +48,30 @@ class ReceiptColumns(unittest.TestCase):
         self.assertEqual(self.draft("样例幼儿园", signature=True).group, "")
         self.assertEqual(self.draft("样例幼儿园（儿）", signature=True).group, "学生")
 
+    def test_foreground_sales_ticket_date_and_explicit_group_exclude_background_menu(self):
+        labels = ("品名", "单位", "数量", "单价", "金额")
+        values = ("红富士苹果", "斤", "4", "6", "24")
+        foreground = [tok(200, 54, "润思达"), tok(240, 54, "单据编号：TEST-0001"), tok(240, 65, "销售单")]
+        for i, (label, value) in enumerate(zip(labels, values)):
+            foreground.extend((tok(80 + 80*i, 116, label), tok(80 + 80*i, 134, value)))
+        background = [tok(235, 10, "配送日期：2026-11-30"), tok(235, 22, "每周食谱2026-11-30~2026-12-4"),
+                      tok(245, 38, "教职工")]
+        explicit = [tok(180, 88, "日期：2026-12-02"), tok(340, 82, "学生")]
+        ticket = parse_tokens(background + foreground + explicit)
+        self.assertEqual((ticket.date.isoformat(), ticket.group, ticket.number), ("2026-12-02", "学生", "TEST-0001"))
+        self.assertEqual(ticket.supplier, "润思达")
+        unsigned = parse_tokens(background + foreground)
+        self.assertIsNone(unsigned.date)
+        self.assertEqual(unsigned.group, "")
+        conflicting = parse_tokens(foreground + explicit + [tok(320, 92, "教职工")])
+        self.assertEqual(conflicting.group, "")
+        for label in ("日期：", "单据时间：", ""):
+            with self.subTest(label=label):
+                stamped = parse_tokens(background + foreground + [tok(180, 88, label + "2026-12-02 08:30")])
+                self.assertEqual(stamped.date.isoformat(), "2026-12-02")
+        ambiguous = parse_tokens(foreground + explicit + [tok(280, 89, "日期：2026-12-03")])
+        self.assertIsNone(ambiguous.date)
+
     def test_yiming_milk_preserves_volume_and_supplier_alias_on_the_same_ticket(self):
         labels = ("商品名", "单位", "数量", "结算单价", "结算金额")
         values = ("一鸣鲜牛奶200ml/瓶", "瓶", "181", "2.18", "394.58")

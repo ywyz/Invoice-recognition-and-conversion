@@ -131,12 +131,23 @@ def _date(text):
     return None
 
 
-def labeled_date(text):
-    """Prefer delivery dates printed on the foreground header to other dates in the photo."""
-    for labels in (r"送货日期|配送日期|配送时间|交货日期", r"订单日期|下单日期|单据日期|出库日期|发货日期"):
-        for match in re.finditer(rf"(?:{labels})[：:\s]*(20\d{{2}}[年./-]\d{{1,2}}[月./-]\d{{1,2}})", text):
-            if day := _date(match[1]):
-                return day
+_PRINTED_DATE = r"20\d{2}[年./-]\d{1,2}[月./-]\d{1,2}"
+_DATE_LABELS = (r"送货日期|配送日期|配送时间|交货日期", r"订单日期|下单日期|单据日期|单据时间|出库日期|发货日期")
+
+
+def labeled_date(text, *, foreground=False):
+    """Prefer the ticket's delivery date, then its document date. Reject ambiguous dates."""
+    patterns = [rf"(?:{labels})[：:\s]*({_PRINTED_DATE})" for labels in _DATE_LABELS]
+    if foreground:
+        # A weekly menu may remain visible behind a ticket. Its date range does not
+        # date the delivery. Keep times and weekdays attached to single dates.
+        text = "\n".join(s for s in text.splitlines() if not re.search(rf"{_PRINTED_DATE}日?[～~至到—-]", s))
+        patterns.extend([rf"(?:^|\n)日期[：:\s]*({_PRINTED_DATE})", rf"({_PRINTED_DATE})"])
+    for pattern in patterns:
+        days = {_date(s) for s in re.findall(pattern, text)}
+        days.discard(None)
+        if days:
+            return days.pop() if len(days) == 1 else None
     return None
 
 
@@ -166,7 +177,14 @@ def parse_tokens(tokens: list[Token], source="") -> Receipt:
     def level(t):
         return t.y - anchor.y - slope * (t.x - anchor.x)
 
+    header_top = -12 * h
+    title_levels = [level(t) for t in tokens if header_top < level(t) < 0
+                    and re.search(r"(?:销售单|送货单|配送单|出库单)$", t.text)]
+    if title_levels:
+        # A second sheet behind the ticket can show a menu date or a different group.
+        header_top = max(title_levels) - h * 0.55
     preamble = [t.text for t in tokens if -12 * h < level(t) < h * 0.45]
+    foreground = [t.text for t in tokens if header_top < level(t) < h * 0.45]
     # Prefer the last supplier printed before the table; sheets below can show through.
     suppliers = (
         ("润思达", "润思达"),
@@ -182,13 +200,15 @@ def parse_tokens(tokens: list[Token], source="") -> Receipt:
             if marker in line:
                 result.supplier = supplier
     header_text = "\n".join(preamble)
-    result.date = labeled_date(header_text) or _date(header_text)
+    result.date = labeled_date("\n".join(foreground), foreground=True)
     group_text = "\n".join(
-        t.text for t in tokens if -9 * h < level(t) < 2.7 * h and not re.match(r"教师[：:]", t.text)
+        t.text for t in tokens if max(-9 * h, header_top) < level(t) < 2.7 * h and not re.match(r"教师[：:]", t.text)
     )
-    if re.search(r"教师|教职工|[（(]师[）)]", group_text):
+    staff = bool(re.search(r"教师|教职工|[（(]师[）)]", group_text))
+    student = "学生" in foreground or bool(re.search(r"幼儿园幼儿|[（(]儿[）)]|(?:^|\n)幼儿(?:\n|$)", group_text))
+    if staff and not student:
         result.group = "教职工"
-    elif re.search(r"幼儿园幼儿|[（(]儿[）)]|(?:^|\n)幼儿(?:\n|$)", group_text):
+    elif student and not staff:
         result.group = "学生"
     match = re.search(r"(?:订单编号|单据编号|据编号|订单号|号)[：:]?([a-zA-Z0-9-]{6,})", header_text)
     if match:
