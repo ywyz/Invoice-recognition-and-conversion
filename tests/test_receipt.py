@@ -48,6 +48,16 @@ class ReceiptColumns(unittest.TestCase):
         self.assertEqual(self.draft("样例幼儿园", signature=True).group, "")
         self.assertEqual(self.draft("样例幼儿园（儿）", signature=True).group, "学生")
 
+    def test_yiming_milk_preserves_volume_and_supplier_alias_on_the_same_ticket(self):
+        labels = ("商品名", "单位", "数量", "结算单价", "结算金额")
+        values = ("一鸣鲜牛奶200ml/瓶", "瓶", "181", "2.18", "394.58")
+        tokens = [tok(200, 12, "日源食品有限公司送货单"), tok(100, 30, "样例幼儿园（儿）")]
+        for i, (label, value) in enumerate(zip(labels, values)):
+            tokens.extend((tok(100 + i * 100, 70, label), tok(100 + i * 100, 92, value)))
+        receipt = parse_tokens(tokens)
+        self.assertEqual(receipt.supplier, "日源食品有限公司")
+        self.assertEqual((receipt.items[0].name, receipt.items[0].unit), (values[0], values[1]))
+
     def test_missing_columns_returns_reviewable_draft(self):
         r = parse_tokens([tok(20, 20, "数量"), tok(40, 40, "4")])
         self.assertFalse(r.items)

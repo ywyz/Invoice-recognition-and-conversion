@@ -12,6 +12,7 @@ import requests
 from PIL import Image
 
 from deepseek_receipt import DeepSeekError, recognize_deepseek
+from receipt import Receipt
 
 
 class DeepSeekReceiptTests(unittest.TestCase):
@@ -42,6 +43,21 @@ class DeepSeekReceiptTests(unittest.TestCase):
     def call(self):
         self.set_content(json.dumps(self.data, ensure_ascii=False))
         return recognize_deepseek(self.path, "unit-test-key")
+
+    def test_year_is_corrected_only_with_a_matching_printed_ticket(self):
+        self.path = self.path.rename(self.path.with_name("微信图片_20261203183000_1.jpg"))
+        self.data["date"] = "2025-12-03"
+        ticket = self.data["number"]
+        old, new = date(2025, 12, 3), date(2026, 12, 3)
+        with patch("deepseek_receipt.recognize") as local:
+            local.return_value = Receipt(new, number=ticket, text="订单日期：2026.12.03")
+            self.assertEqual(self.call().date, new)
+            local.return_value = Receipt(new, number="DIFFERENT", text="订单日期：2026.12.03")
+            self.assertEqual(self.call().date, old)
+            local.return_value = Receipt(old, number=ticket, text="订单日期：2025.12.03")
+            self.assertEqual(self.call().date, old)
+            local.side_effect = OSError("本地重读不可用")
+            self.assertEqual(self.call().date, old)
 
     def test_request_and_decimal_fields(self):
         self.data["items"][0].update(name="＊青*椒＊", spec="3*2袋")

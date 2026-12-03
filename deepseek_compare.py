@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+from ledger import supplier_specific_rule
 from receipt import Receipt, ReceiptItem
 
 
@@ -149,8 +150,13 @@ def apply_differences(drafts, ai: Receipt, choices, matches):
             if ("date" in updates or "supplier" in updates or
                     {"name", "spec", "unit", "reference", "reference_unit"}.intersection(fields)):
                 changes.update(official_name="")
-            if "supplier" in updates or {"name", "spec", "unit"}.intersection(fields):
-                changes.update(rule="", contract="")
+            item_changed = bool({"name", "spec", "unit"}.intersection(fields))
+            if "supplier" in updates or item_changed:
+                changes.update(contract="")
+                if item_changed or not draft.explicit_rule or supplier_specific_rule(draft.rule):
+                    changes.update(rule="", explicit_rule=False)
+            if "date" in updates or "supplier" in updates or item_changed:
+                changes.update(retail_quote=None)
         output.append(replace(draft, **changes))
 
     # Preallocate even unselected rows, so picking one candidate never renumbers another.

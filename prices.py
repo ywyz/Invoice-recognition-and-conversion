@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import sqlite3
+import zipfile
+from bisect import bisect_right
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
 from urllib.parse import urldefrag, urljoin, urlsplit
 from urllib.request import Request, urlopen
@@ -43,6 +48,29 @@ class Bulletin:
     date: date
     url: str
     rows: tuple[PriceRow, ...]
+
+
+@dataclass(frozen=True)
+class PrefetchResult:
+    delivery: date
+    published: date | None
+    status: str
+
+
+def delivery_range(start, end):
+    if start > end or start == date.min:
+        raise PriceError("请填写有效的送货起止日期，结束日期须等于或晚于开始日期。")
+    return (start + timedelta(days=offset) for offset in range((end - start).days + 1))
+
+
+def _cache_date(value):
+    try:
+        day = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise PriceError("缓存包中的日期格式无效。") from None
+    if day.isoformat() != value:
+        raise PriceError("缓存包的日期须为 YYYY-MM-DD。")
+    return day
 
 
 def _text(tag):
@@ -348,17 +376,24 @@ class PriceStore:
 
     def _save(self, bulletin, raw, *, target=None):
         with closing(self._connect()) as db, db:
-            day = bulletin.date.isoformat()
-            db.execute("INSERT INTO bulletins VALUES (?, ?, ?) ON CONFLICT(day) DO UPDATE "
-                       "SET url=excluded.url, html=excluded.html", (day, bulletin.url, raw))
-            # A newly published/imported date can invalidate a previously verified gap.
-            db.execute("DELETE FROM selections WHERE day < ? AND target >= ?", (day, day))
+            self._save_article(db, bulletin, raw)
             if target is not None and target != bulletin.date:
                 self._record_selection(db, target, bulletin.date)
         return bulletin
 
     @staticmethod
+    def _save_article(db, bulletin, raw):
+        day = bulletin.date.isoformat()
+        db.execute("INSERT INTO bulletins VALUES (?, ?, ?) ON CONFLICT(day) DO UPDATE "
+                   "SET url=excluded.url, html=excluded.html", (day, bulletin.url, raw))
+        # Newer evidence supersedes an earlier, previously verified gap.
+        db.execute("DELETE FROM selections WHERE day < ? AND target >= ?", (day, day))
+
+    @staticmethod
     def _record_selection(db, target, chosen):
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        if chosen >= target or target >= today:
+            raise PriceError("仅可为已经结束的日期记录向前选用的公示。")
         nearer = db.execute("SELECT MAX(day) FROM bulletins WHERE day > ? AND day <= ?",
                             (chosen.isoformat(), target.isoformat())).fetchone()[0]
         if nearer:
@@ -399,6 +434,97 @@ class PriceStore:
         target = delivery_date - timedelta(days=1)
         raw, bulletin = _fetch_bulletin(target)
         return self._save(bulletin, raw, target=target)
+
+    def prefetch(self, days, progress=None, completed=None):
+        results = []
+        for day in days:
+            if progress:
+                progress(day)
+            try:
+                cached = self.cached_for_delivery(day)
+                bulletin = cached or self.fetch(day)
+                result = PrefetchResult(day, bulletin.date, "已有缓存" if cached else "已获取")
+            except (PriceError, OSError, sqlite3.Error) as exc:
+                result = PrefetchResult(day, None, str(exc))
+            results.append(result)
+            if completed:
+                completed(result)
+        return results
+
+    def export_cache(self, destination):
+        destination = Path(destination)
+        if destination.resolve() == self.database.resolve():
+            raise PriceError("请选择数据库以外的 ZIP 文件保存缓存包。")
+        with NamedTemporaryFile(dir=destination.parent, delete=False) as temp:
+            name = temp.name
+        try:
+            with closing(self._connect()) as db, zipfile.ZipFile(name, "w", zipfile.ZIP_DEFLATED) as archive:
+                db.execute("BEGIN")
+                articles = {}
+                for day, url, raw in db.execute("SELECT day,url,html FROM bulletins ORDER BY day"):
+                    articles[day] = url
+                    archive.writestr(f"articles/{day}.html", raw)
+                if not articles:
+                    raise PriceError("本机还没有可导出的公示。")
+                selections = dict(db.execute("SELECT target,day FROM selections ORDER BY target"))
+                manifest = {"format": "invoice-price-cache-v1", "articles": articles, "selections": selections}
+                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+            os.replace(name, destination)
+            return len(articles)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    def import_cache(self, source):
+        try:
+            with zipfile.ZipFile(source) as archive, closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                return self._read_cache(archive, db)
+        except (zipfile.BadZipFile, KeyError, UnicodeError, json.JSONDecodeError, RuntimeError, NotImplementedError) as exc:
+            raise PriceError("无法读取缓存包，请重新选择本软件导出的完整 ZIP 文件。") from exc
+
+    def _read_cache(self, archive, db):
+        if archive.getinfo("manifest.json").file_size > _MAX_BYTES:
+            raise PriceError("缓存包的日期清单过大。")
+        manifest = json.loads(archive.read("manifest.json"))
+        if not isinstance(manifest, dict) or manifest.get("format") != "invoice-price-cache-v1":
+            raise PriceError("缓存包格式或版本不受支持。")
+        articles, selections = manifest.get("articles"), manifest.get("selections")
+        if not isinstance(articles, dict) or not articles or not isinstance(selections, dict):
+            raise PriceError("缓存包缺少公示清单或日期对应关系。")
+        days = sorted(_cache_date(value) for value in articles)
+        expected = {"manifest.json", *(f"articles/{day}.html" for day in days)}
+        if set(archive.namelist()) != expected or len(archive.infolist()) != len(expected):
+            raise PriceError("缓存包的文件与公示清单不一致。")
+        for day in days:
+            url = articles[day.isoformat()]
+            if not isinstance(url, str) or not url.strip():
+                raise PriceError(f"{day} 公示缺少官方文章网址。")
+            entry = archive.getinfo(f"articles/{day}.html")
+            if entry.file_size > _MAX_BYTES:
+                raise PriceError(f"{day} 的公示网页过大。")
+            raw = archive.read(entry)
+            bulletin = parse_bulletin(raw, url, day)
+            existing = db.execute("SELECT url,html FROM bulletins WHERE day=?", (day.isoformat(),)).fetchone()
+            if existing:
+                local = parse_bulletin(existing[1], existing[0], day)
+                if urlsplit(local.url).path != urlsplit(bulletin.url).path or local.rows != bulletin.rows:
+                    raise PriceError(f"{day} 的原文地址或均价表与本机内容冲突，请核对官方原文。")
+            else:
+                self._save_article(db, bulletin, raw)
+        skipped = 0
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        for target_text, chosen_text in selections.items():
+            target, chosen = _cache_date(target_text), _cache_date(chosen_text)
+            nearest = bisect_right(days, target) - 1
+            if nearest < 0 or days[nearest] != chosen or chosen >= target or target >= today:
+                raise PriceError(f"{target} 的选用关系与缓存包内公示日期不一致。")
+            nearer = db.execute("SELECT 1 FROM bulletins WHERE day > ? AND day <= ? LIMIT 1",
+                                (chosen_text, target_text)).fetchone()
+            if nearer:
+                skipped += 1
+            else:
+                self._record_selection(db, target, chosen)
+        return len(days), skipped
 
     def select_import(self, delivery_date, bulletin_date, confirmed_gap=False):
         target = delivery_date - timedelta(days=1)

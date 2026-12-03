@@ -1,14 +1,16 @@
 import os
+import json
 import sqlite3
 import tempfile
 import unittest
+import zipfile
 from contextlib import closing
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
-from prices import (CATALOG_URL, PriceError, PriceStore, _browser_bulletin, _fetch_bulletin,
+from prices import (CATALOG_URL, PriceError, PriceStore, _browser_bulletin, _fetch_bulletin, delivery_range,
                     _http_bulletin, parse_bulletin)
 
 
@@ -119,6 +121,101 @@ class CachedSelectionTests(unittest.TestCase):
         self.assertEqual(self.store.cached_dates(), [MON])
         with closing(sqlite3.connect(self.store.database)) as db:
             self.assertEqual(db.execute("SELECT html FROM bulletins").fetchone()[0], bulletin(MON))
+
+    def test_prefetch_range_reuses_cache_and_retries_only_failures(self):
+        self.import_day(MON)
+        days = delivery_range(MON, TUE)
+        with patch("prices._fetch_bulletin", side_effect=PriceError("HTTP 403")) as fetch:
+            results = self.store.prefetch(days)
+        fetch.assert_called_once_with(MON - timedelta(days=1))
+        self.assertEqual([(r.delivery, r.published, r.status) for r in results],
+                         [(MON, None, "HTTP 403"), (TUE, MON, "已有缓存")])
+        failures = [r.delivery for r in results if not r.published]
+        with patch("prices._fetch_bulletin", return_value=(bulletin(FRI), parse_bulletin(bulletin(FRI)))):
+            retry = self.store.prefetch(failures)
+        self.assertEqual((retry[0].delivery, retry[0].published, retry[0].status), (MON, FRI, "已获取"))
+        with self.assertRaises(PriceError):
+            delivery_range(TUE, MON)
+
+    def test_cache_round_trip_attaches_verified_gaps_and_preserves_newer_evidence(self):
+        self.import_day(FRI)
+        self.store.select_import(TUE, FRI, confirmed_gap=True)
+        archive = self.folder / "缓存.zip"
+        self.assertEqual(self.store.export_cache(archive), 1)
+        recipient = PriceStore(self.folder / "offline")
+        with patch("prices._fetch_bulletin", side_effect=AssertionError("network")):
+            self.assertEqual(recipient.import_cache(archive), (1, 0))
+            self.assertEqual(recipient.import_cache(archive), (1, 0))
+            self.assertEqual(recipient.fetch(TUE), self.store.get(FRI))
+            self.assertIsNone(recipient.cached_for_delivery(MON))
+            self.import_day(MON)
+            recipient.import_html(self.folder / f"{MON}.html")
+            self.assertEqual(recipient.import_cache(archive), (1, 1))
+            self.assertEqual(recipient.fetch(TUE).date, MON)
+
+    def test_cache_rejects_invalid_article_and_mapping_without_partial_import(self):
+        self.import_day(FRI)
+        self.import_day(MON)
+        archive = self.folder / "export.zip"
+        self.store.export_cache(archive)
+        with zipfile.ZipFile(archive) as z:
+            original = {name: z.read(name) for name in z.namelist()}
+        for fault in ["wrong day", "wrong source", "invalid gap", "missing article"]:
+            with self.subTest(fault=fault):
+                contents = original.copy()
+                manifest = json.loads(contents["manifest.json"])
+                if fault == "wrong day":
+                    contents[f"articles/{MON}.html"] = bulletin(FRI, saved=False)
+                elif fault == "wrong source":
+                    manifest["articles"][str(MON)] = "https://example.invalid/article.html"
+                elif fault == "invalid gap":
+                    manifest["selections"][str(MON)] = str(FRI)
+                else:
+                    del contents[f"articles/{MON}.html"]
+                contents["manifest.json"] = json.dumps(manifest).encode()
+                wrong = self.folder / "corrupt.zip"
+                with zipfile.ZipFile(wrong, "w") as z:
+                    for name, data in contents.items():
+                        z.writestr(name, data)
+                recipient = PriceStore(self.folder / "empty")
+                with self.assertRaises(PriceError):
+                    recipient.import_cache(wrong)
+                self.assertEqual(recipient.cached_dates(), [])
+
+    def test_same_day_conflict_keeps_existing_cache_and_empty_export_keeps_file(self):
+        archive = self.folder / "export.zip"
+        archive.write_bytes(b"original")
+        with self.assertRaises(PriceError):
+            self.store.export_cache(archive)
+        self.assertEqual(archive.read_bytes(), b"original")
+        self.import_day(FRI)
+        self.store.export_cache(archive)
+        changed = self.folder / "changed.html"
+        changed.write_bytes(bulletin(FRI).replace(b"<td>5</td>", b"<td>6</td>"))
+        recipient = PriceStore(self.folder / "other")
+        recipient.import_html(changed)
+        with self.assertRaisesRegex(PriceError, "冲突"):
+            recipient.import_cache(archive)
+        self.assertEqual(recipient.get(FRI).rows[0].price, Decimal("6"))
+
+    def test_same_official_article_with_tracking_query_merges_whole_package(self):
+        self.import_day(FRI)
+        self.import_day(MON)
+        archive = self.folder / "prices.zip"
+        self.store.export_cache(archive)
+        recipient = PriceStore(self.folder / "receiver")
+        recipient.import_html(self.folder / f"{FRI}.html", LINKS[FRI] + "?from=mobile")
+        self.assertEqual(recipient.import_cache(archive), (2, 0))
+        self.assertEqual(recipient.get(FRI).url, LINKS[FRI] + "?from=mobile")
+        self.assertEqual(recipient.get(MON), self.store.get(MON))
+
+        different = PriceStore(self.folder / "different")
+        same_prices = self.folder / "other-source.html"
+        same_prices.write_bytes(bulletin(FRI, saved=False))
+        different.import_html(same_prices, BASE + "different-article.html")
+        with self.assertRaisesRegex(PriceError, "冲突"):
+            different.import_cache(archive)
+        self.assertEqual(different.cached_dates(), [FRI])
 
     def test_failure_never_automatically_substitutes_an_older_file(self):
         self.import_day(FRI)

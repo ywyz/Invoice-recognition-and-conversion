@@ -14,8 +14,9 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 
 from credentials import load_key, save_key
 from appearance import apply_theme
-from ledger import DEFAULT_RULES
+from ledger import DEFAULT_RULES, FRUIT_RULES
 from prices import CATALOG_URL, PriceStore
+from price_cache_ui import PriceCacheWindow
 from review import Review
 from updater import apply_update, check_update, download_update
 from version import REPOSITORY, VERSION
@@ -122,6 +123,9 @@ class App:
                 if event == "status":
                     self.status.set(value)
                     continue
+                if event == "progress":
+                    callback(value)
+                    continue
                 if event == "update":
                     if value:
                         self.offer_update(value)
@@ -152,6 +156,8 @@ class App:
         ttk.Entry(top, textvariable=self.day, width=14).pack(side="left", padx=6)
         ttk.Button(top, text="获取官方价格", command=self.fetch_day).pack(side="left")
         ttk.Button(top, text="导入公示网页", command=self.import_html).pack(side="left", padx=6)
+        ttk.Button(top, text="离线公示缓存", command=self.open_price_cache).pack(side="left")
+        self.price_cache_window = None
         ttk.Button(top, text="打开官网", command=lambda: webbrowser.open(CATALOG_URL)).pack(side="right")
         second = ttk.Frame(self.price_tab)
         second.pack(fill="x", pady=(12, 4))
@@ -217,6 +223,29 @@ class App:
                      lambda b: self.assign(day, b),
                      lambda error: messagebox.showwarning("公示待获取", error + "\n可导入该期官方 HTML 后继续。"))
 
+    def open_price_cache(self):
+        if self.price_cache_window is None:
+            self.price_cache_window = PriceCacheWindow(self)
+        self.price_cache_window.window.deiconify()
+        self.price_cache_window.window.lift()
+
+    def price_snapshot(self):
+        days = {r.receipt.date for r in self.review.rows if r.receipt.date} | set(self.by_delivery)
+        return {day: self.by_delivery.get(day) or self.store.cached_for_delivery(day) for day in days}
+
+    def sync_price_cache(self, prior):
+        for day, old in prior.items():
+            current = self.store.cached_for_delivery(day)
+            if current != old:
+                self.review.price_changed(day)
+            if current:
+                self.by_delivery[day] = current
+            else:
+                self.by_delivery.pop(day, None)
+        self.refresh_cache()
+        if self.active:
+            self.display(self.store.get(self.active.date))
+
     def import_html(self):
         path = filedialog.askopenfilename(title="导入官方价格文章",
                                           filetypes=[("官网网页", "*.html *.htm"), ("所有文件", "*.*")])
@@ -269,11 +298,14 @@ class App:
 
     def build_settings(self):
         self.rules = {**DEFAULT_RULES, **self.settings.get("rules", {})}
+        for name in FRUIT_RULES:
+            self.rules[name] = {**self.rules[name], "mode": "retail"}
         ttk.Label(self.config_tab, text="核价规则").pack(anchor="w")
         self.rule_list = table(self.config_tab, [("name","规则",250),("mode","计算方式",250),
                                                  ("value","系数 / 固定价",180)], 10)
         self.rule_labels = {"ratio":"公示均价 × 系数", "milk":"每 100 毫升", "fixed":"固定上限",
-                            "contract":"园方约定价", "receipt":"按票面金额结算"}
+                            "contract":"园方约定价", "receipt":"按票面金额结算",
+                            "retail":"大润发优鲜市场价 × 系数"}
         self.show_rules()
         self.rule_list.bind("<Double-1>", lambda _: self.change_rule())
         ttk.Button(self.config_tab, text="修改所选规则", command=self.change_rule).pack(anchor="w")

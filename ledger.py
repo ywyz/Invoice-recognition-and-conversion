@@ -22,6 +22,7 @@ from receipt import Receipt, ReceiptItem, number
 
 
 FACE_VALUE_RULE = "票面金额100%"
+FRUIT_RULES = {"润思达水果": "0.79", "福汇水果": "0.80"}
 DEFAULT_RULES = {
     name: {"mode": "ratio", "value": value}
     for name, value in [
@@ -33,12 +34,11 @@ DEFAULT_RULES = {
         ("牛肉", "0.78"),
         ("豆制品", "0.78"),
         ("猪产品", "0.79"),
-        ("润思达水果", "0.79"),
-        ("福汇水果", "0.80"),
     ]
 }
 DEFAULT_RULES.update(
     {
+        **{name: {"mode": "retail", "value": value} for name, value in FRUIT_RULES.items()},
         "月日源牛奶": {"mode": "milk", "value": "1.09"},
         "月日源酸奶": {"mode": "milk", "value": "1.15"},
         "天天牛奶": {"mode": "milk", "value": "1.11"},
@@ -63,10 +63,24 @@ def _supplier(s):
     return text
 
 
+def fruit_rule_for_supplier(supplier):
+    name = _supplier(supplier) + "水果"
+    return name if name in FRUIT_RULES else ""
+
+
+def supplier_specific_rule(rule):
+    return rule in FRUIT_RULES or DEFAULT_RULES.get(rule, {}).get("mode") == "milk"
+
+
 def infer_rule(name, supplier):
     n, s = _compact(name), _supplier(supplier)
-    if "酸奶" in n or "牛奶" in n:
-        return s + ("酸奶" if "酸奶" in n else "牛奶") if s in ("月日源", "天天") else "约定价"
+    if any(food in n for food in ("面包", "饼干", "蛋糕", "吐司", "糕点")):
+        return FACE_VALUE_RULE
+    if any(food in n for food in ("酸奶", "酸牛奶", "牛奶", "鲜奶", "纯奶")):
+        if "一鸣" in n and re.fullmatch(r"(?:南通)?日{1,2}源食品有限公司", s):
+            s = "月日源"
+        kind = "酸奶" if "酸奶" in n or "酸牛奶" in n else "牛奶"
+        return s + kind if s in ("月日源", "天天") else FACE_VALUE_RULE
     if "熟" in n and "鹌鹑蛋" in n:
         return "熟鹌鹑蛋"
     for food, key in (
@@ -81,6 +95,11 @@ def infer_rule(name, supplier):
         ("豆腐", "豆制品"),
         ("百叶", "豆制品"),
         ("香干", "豆制品"),
+        ("百页", "豆制品"),
+        ("茶干", "豆制品"),
+        ("腐竹", "豆制品"),
+        ("素鸡", "豆制品"),
+        ("鸡毛菜", "蔬菜"),
         ("猪", "猪产品"),
         ("精肉", "猪产品"),
         ("碎肉", "猪产品"),
@@ -108,9 +127,22 @@ def infer_rule(name, supplier):
             "桃",
             "草莓",
             "火龙果",
+            "冬枣",
+            "鲜枣",
+            "桔",
+            "柑",
+            "柚",
+            "桂圆",
+            "圣女果",
+            "芒果",
+            "蓝莓",
+            "荔枝",
+            "提子",
+            "车厘子",
+            "甜瓜",
         )
     ):
-        return s + "水果" if s in ("福汇", "润思达") else "约定价"
+        return fruit_rule_for_supplier(supplier) or FACE_VALUE_RULE
     if any(
         f in n
         for f in (
@@ -136,10 +168,29 @@ def infer_rule(name, supplier):
             "丝瓜",
             "南瓜",
             "山药",
+            "茭白",
+            "西兰花",
+            "四季豆",
+            "豇豆",
+            "豆芽",
+            "豆苗",
+            "茼蒿",
+            "芋艿",
+            "西葫芦",
+            "水芹",
+            "西芹",
+            "韭黄",
+            "春笋",
+            "冬笋",
+            "红薯",
+            "洋芋",
+            "马铃薯",
+            "莴苣",
+            "豌豆",
         )
     ):
         return "蔬菜"
-    return "约定价"
+    return FACE_VALUE_RULE
 
 
 _ALIASES = {
@@ -236,6 +287,19 @@ def recommend(name, spec, reference, bulletin_rows, unit="斤", *, reference_uni
 
 
 @dataclass(frozen=True)
+class RetailQuote:
+    price: Decimal
+    unit: str
+
+    def __post_init__(self):
+        if not self.price.is_finite() or self.price <= 0 or not self.unit.startswith("元/") or len(self.unit) < 3:
+            raise ValueError("请输入大于 0 的大润发优鲜市场价，并选择对应的计价单位。")
+
+    def description(self):
+        return f"大润发优鲜（手工录入）：{self.price} {self.unit}"
+
+
+@dataclass(frozen=True)
 class Evaluation:
     rule_key: str
     unit: str
@@ -248,35 +312,48 @@ class Evaluation:
     total: Decimal | None
     difference: Decimal | None
     excess: Decimal | None
+    retail_quote: RetailQuote | None = None
 
 
 def _money(value):
     return value.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
 
 
-def _millilitres(spec, unit):
+def _millilitres(spec, unit, name):
     if unit not in ("盒", "瓶", "袋", "杯", "包"):
         return None
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)(ml|毫升|l|升)(?:/(?:盒|瓶|袋|杯|包))?", _compact(spec))
-    if not match:
+    volumes = set()
+    for field in (spec, name):
+        text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", field or "")).lower()
+        # A range or multi-pack needs the reviewer to establish a single unit's volume.
+        if re.search(r"(?:[×*x]\d|\d[×*x]|\d[-~至]\d)", text):
+            return None
+        for match in re.finditer(r"(?<![\d.])(\d+(?:\.\d+)?)(ml|毫升|l|升)(?![a-z])(?:/(.))?", text):
+            if match[3] and match[3] != unit:
+                return None
+            volumes.add(Decimal(match[1]) * (1000 if match[2] in ("l", "升") else 1))
+    if len(volumes) != 1:
         return None
-    value = Decimal(match[1]) * (1000 if match[2] in ("l", "升") else 1)
-    return value if value > 0 else None
+    volume = next(iter(volumes))
+    return volume if volume > 0 else None
 
 
-def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=None, contract_price=None):
+def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=None, contract_price=None, *, retail_quote=None):
     """Keep the unit limit exact; round only settlement and each positive excess to fen."""
     unit, factor = _unit(item.unit)
     quantity, price = number(item.quantity), number(item.price)
     quantity = quantity * factor if quantity is not None else None
     price = price / factor if price is not None else None
-    if hasattr(market_price, "unit"):
+    rule = rules.get(rule_key, {})
+    mode, value = rule.get("mode"), number(rule.get("value"))
+    if mode == "retail":
+        market_price = retail_quote.price if retail_quote else None
+        market_unit = retail_quote.unit if retail_quote else None
+    elif hasattr(market_price, "unit"):
         market_unit, market_price = market_price.unit, market_price.price
     official_unit, official_factor = _unit(market_unit or unit)
     market = number(market_price)
     market = market / official_factor if market and market > 0 and official_unit == unit else None
-    rule = rules.get(rule_key, {})
-    mode, value = rule.get("mode"), number(rule.get("value"))
     if mode == "receipt":
         amount = number(item.amount)
         if price is None and amount is not None and quantity is not None and quantity > 0:
@@ -287,13 +364,13 @@ def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=Non
         return Evaluation(rule_key, unit, quantity, price, None, None, price, "√", _money(amount),
                           Decimal(0), Decimal(0))
     ratio = limit = None
-    if mode == "ratio" and value and value > 0:
+    if mode in ("ratio", "retail") and value and value > 0:
         ratio = value
         if market is not None:
             limit = market * ratio
     elif mode == "fixed" and unit == "斤":
         limit = value
-    elif mode == "milk" and value and (ml := _millilitres(item.spec, unit)):
+    elif mode == "milk" and value and (ml := _millilitres(item.spec, unit, item.name)):
         limit = value * ml / 100
     elif mode == "contract":
         limit = number(contract_price)
@@ -307,7 +384,8 @@ def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=Non
     excess = _money(max(Decimal(0), difference) * quantity) if difference is not None else None
     status = "待核" if difference is None else ("×" if difference > 0 else "√")
     return Evaluation(
-        rule_key, unit, quantity, price, market, ratio, limit, status, total, difference, excess
+        rule_key, unit, quantity, price, market, ratio, limit, status, total, difference, excess,
+        retail_quote if mode == "retail" else None,
     )
 
 
@@ -489,6 +567,10 @@ def _differences(sheet, n, cached, rec):
                 ("市场价", _value(sheet.cell(n, 6), cached), e.market_price),
             ]
         )
+        market_comment = sheet.cell(n, 6).comment
+        old_retail = market_comment.text if market_comment and market_comment.text.startswith("大润发优鲜（手工录入）：") else None
+        if old_retail or e.retail_quote:
+            checks.append(("市场价来源", old_retail, e.retail_quote.description() if e.retail_quote else None))
     checks.append(("价格上限", _cap(sheet, n, cached), e.limit))
     total = _value(sheet.cell(n, 11), cached)
     if total is not None:
@@ -554,7 +636,11 @@ def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14):
     sheet.cell(n, 5).number_format = "0.00%"
     market_cell = sheet.cell(n, 6)
     market_cell.value = e.market_price
-    market_cell.hyperlink = rec.official_url if e.market_price is not None and e.ratio is not None and rec.official_url else None
+    market_cell.hyperlink = rec.official_url if e.market_price is not None and e.ratio is not None and not e.retail_quote and rec.official_url else None
+    if e.retail_quote:
+        market_cell.comment = Comment(e.retail_quote.description(), "食材核价")
+    elif market_cell.comment and market_cell.comment.text.startswith("大润发优鲜（手工录入）："):
+        market_cell.comment = None
     if market_cell.hyperlink:
         link_font = copy(market_cell.font)
         link_font.color = "0563C1"

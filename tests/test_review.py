@@ -18,7 +18,7 @@ from ledger import DEFAULT_RULES, FACE_VALUE_RULE, evaluate
 from prices import parse_bulletin
 from receipt import Receipt, ReceiptItem
 from review import Editor
-from test_prices import LINKS, MON, bulletin
+from test_prices import FRI, LINKS, MON, TUE, bulletin
 
 
 def descendants(widget):
@@ -60,6 +60,46 @@ class DesktopReviewTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(self.app.busy)
         self.assertFalse(self.errors.called, self.errors.call_args_list)
+
+    def test_wrong_year_can_be_corrected_from_manual_price_selection(self):
+        delivery = date.fromordinal(MON.toordinal() + 1)
+        wrong = delivery.replace(year=delivery.year - 1)
+        stored = self.folder / "saved.html"
+        stored.write_bytes(bulletin(MON))
+        self.app.store.import_html(stored)
+        item = ReceiptItem("猪肉", "斤", Decimal(1), Decimal(10), Decimal(10))
+        receipt = Receipt(wrong, "苏食", "学生", items=[item])
+        self.app.review.append(receipt)
+        self.app.review.append(Receipt(delivery, "苏食", "学生", items=[item]))
+        editor = Editor(self.app.review, 0)
+        self.assertIsNone(editor.bulletin)
+        self.assertIn(str(wrong), editor.hint.get())
+        with patch("review.simpledialog.askstring", return_value=None):
+            editor.choose_official()
+            self.assertEqual(editor.value("date"), str(wrong))
+        with patch("review.simpledialog.askstring", return_value=str(delivery)) as prompt:
+            editor.choose_official()
+        self.assertEqual(prompt.call_args.kwargs["initialvalue"], str(delivery))
+        self.assertEqual(editor.bulletin.date, MON)
+        self.assertEqual(editor.value("date"), str(delivery))
+        self.assertEqual(receipt.date, wrong)  # Only committing the edit may change the batch.
+        self.assertTrue(any(isinstance(c, tk.Toplevel) and "选择公示品种" in c.title()
+                            for c in descendants(editor.win)))
+
+    def test_open_editor_requires_review_again_after_bulletin_replaced(self):
+        item = ReceiptItem("小葱", "斤", Decimal(1), Decimal(4), Decimal(4))
+        self.app.review.append(Receipt(TUE, "润思达", "学生", items=[item]))
+        self.app.by_delivery[TUE] = parse_bulletin(bulletin(FRI))
+        editor = Editor(self.app.review, 0)
+        self.assertEqual(editor.bulletin.date, FRI)
+        self.app.assign(TUE, parse_bulletin(bulletin(MON)))
+        editor.calculate(True)
+        self.assertFalse(self.app.review.rows[0].confirmed)
+        self.assertEqual(editor.bulletin.date, MON)
+        editor.calculate(True)
+        row = self.app.review.rows[0]
+        self.assertTrue(row.confirmed)
+        self.assertEqual((row.result.market_price, row.official_url), (Decimal("5.08"), LINKS[MON]))
 
     def test_high_dpi_editor_scrolls_the_form_and_keeps_confirm_visible(self):
         self.root.tk.call("tk", "scaling", 2.0)
@@ -163,6 +203,9 @@ class DesktopReviewTests(unittest.TestCase):
         controls = list(descendants(dialog))
         rule = next(x for x in controls if isinstance(x, ttk.Combobox))
         accept = next(x for x in controls if isinstance(x, ttk.Button) and x["text"] == "确认可核对行")
+        self.assertTrue(accept.instate(["!disabled"]))
+        rule.set("约定价")
+        rule.event_generate("<<ComboboxSelected>>")
         self.assertTrue(accept.instate(["disabled"]))
         rule.set(FACE_VALUE_RULE)
         rule.event_generate("<<ComboboxSelected>>")
@@ -177,6 +220,99 @@ class DesktopReviewTests(unittest.TestCase):
         with patch("tkinter.messagebox.askyesno", return_value=True):
             review.remove()
         self.assertEqual([r.item.name for r in review.rows], ["饼干"])
+
+    def test_retail_source_survives_batch_and_resets_on_item_or_rule_change(self):
+        self.app.settings["rules"] = {"福汇水果": {"mode": "ratio", "value": "0.75"}}
+        self.app.build_settings()
+        self.assertEqual(self.app.rules["福汇水果"], {"mode": "retail", "value": "0.75"})
+        day = date(2026, 11, 17)
+        self.app.by_delivery[day] = parse_bulletin(bulletin(MON))
+        row = ReceiptItem("冬枣", "公斤", Decimal(2), Decimal(18), Decimal(36))
+        review = self.app.review
+        review.append(Receipt(day, "福汇", "学生", items=[row]))
+        with patch.object(self.app, "run") as run:
+            review.fetch_batch()
+        run.assert_not_called()
+        self.assertIn("大润发优鲜", self.app.status.get())
+        editor = Editor(review, 0)
+        editor.fields["rule"].set("福汇水果")
+        self.assertIsNone(editor.bulletin)
+        editor.fields["retail_price"].set("0")
+        editor.calculate(True)
+        self.assertTrue(self.errors.called)
+        self.errors.reset_mock()
+        self.assertFalse(review.rows[0].confirmed)
+        editor.fields["retail_price"].set("20")
+        editor.fields["retail_unit"].set("元/公斤")
+        editor.calculate(False)
+        self.assertIn("大润发优鲜 10", editor.preview.get())
+        editor.calculate(True)
+        reviewed = review.rows[0]
+        self.assertEqual((reviewed.result.limit, reviewed.result.excess), (Decimal("7.50"), Decimal(6)))
+        review.price_changed(day)
+        self.assertTrue(reviewed.confirmed)
+        review.rule_changed("福汇水果")
+        self.assertFalse(reviewed.confirmed)
+        recalculated = review.batch_line(reviewed, "福汇水果")
+        self.assertEqual(recalculated.retail_quote, reviewed.retail_quote)
+        self.assertEqual((recalculated.official_name, recalculated.official_url), ("", ""))
+        self.assertIsNone(review.batch_line(recalculated, FACE_VALUE_RULE).retail_quote)
+        reopened = Editor(review, 0)
+        self.assertEqual((reopened.value("retail_price"), reopened.value("retail_unit")), ("20", "元/公斤"))
+        reopened.fields["name"].set("另一规格冬枣")
+        self.assertEqual(reopened.value("retail_price"), "")
+        reopened.fields["retail_price"].set("18")
+        reopened.fields["rule"].set("蔬菜")
+        self.assertEqual(reopened.value("retail_price"), "")
+        reopened.fields["rule"].set("福汇水果")
+        reopened.calculate(True)
+        self.assertEqual(review.rows[0].result.status, "待核")
+        self.assertIsNone(review.rows[0].retail_quote)
+        with self.assertRaisesRegex(ValueError, "大润发优鲜"):
+            review.batch_line(review.rows[0], "福汇水果")
+
+    def test_corrected_supplier_reprices_current_and_other_ticket_lines(self):
+        self.app.settings["rules"] = {"福汇水果": {"mode": "ratio", "value": "0.75"}}
+        self.app.build_settings()
+        review = self.app.review
+        items = [ReceiptItem(name, "斤", Decimal(2), Decimal(9), Decimal(18), line_no=i)
+                 for i, name in enumerate(("冬枣", "苹果", "香蕉"), 1)]
+        review.append(Receipt(date(2026, 11, 17), "润思达", "学生", items=items))
+        apple = Editor(review, 1)
+        apple.fields["retail_price"].set("10")
+        apple.calculate(True)
+        self.assertEqual(review.rows[1].result.limit, Decimal("7.90"))
+        banana = Editor(review, 2)
+        banana.fields["rule"].set(FACE_VALUE_RULE)
+        banana.calculate(True)
+        self.assertTrue(review.rows[2].explicit_rule)
+
+        editor = Editor(review, 0)
+        self.assertEqual(editor.value("rule"), "润思达水果")
+        editor.fields["supplier"].set("南通福汇经贸有限公司")
+        self.assertEqual(editor.value("rule"), "福汇水果")
+        editor.fields["retail_price"].set("10")
+        editor.calculate(True)
+        self.assertEqual(review.rows[0].result.limit, Decimal("7.50"))
+        self.assertEqual(review.rows[1].rule, "福汇水果")
+        self.assertIsNone(review.rows[1].retail_quote)
+        self.assertFalse(review.rows[1].confirmed)
+        self.assertEqual(review.rows[2].rule, FACE_VALUE_RULE)
+        with self.assertRaisesRegex(ValueError, "大润发优鲜"):
+            review.batch_line(review.rows[1], review.rows[1].rule)
+        apple = Editor(review, 1)
+        apple.fields["retail_price"].set("12")
+        apple.calculate(True)
+        review.rule_changed("福汇水果")
+        review.select_all()
+        review.batch_review()
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+        next(w for w in descendants(dialog) if isinstance(w, ttk.Button) and w["text"] == "确认可核对行").invoke()
+        self.assertEqual([d.confirmed for d in review.rows], [True, True, True])
+        self.assertEqual([d.result.ratio for d in review.rows], [Decimal("0.75"), Decimal("0.75"), None])
+        self.assertEqual([d.result.limit for d in review.rows], [Decimal("7.50"), Decimal("9.00"), Decimal(9)])
+        with self.assertRaisesRegex(ValueError, "福汇水果"):
+            review.batch_line(review.rows[0], "润思达水果", explicit=True)
 
     def test_night_switch_applies_to_tables_and_persists(self):
         from app import read_settings
@@ -234,12 +370,16 @@ class DesktopReviewTests(unittest.TestCase):
             return editors[-1]
 
         with patch("review.Editor", side_effect=editor):
-            for pos, upper in enumerate(("3.2004", "2.7808")):
+            for pos, upper in enumerate(("3.2004", "2.8440")):
                 review.tree.selection_set(str(pos))
                 review.edit()
                 e = editors[-1]
-                self.assertTrue(e.choice.get() in e.options)
-                if pos == 1:
+                if pos == 0:
+                    self.assertIn(e.choice.get(), e.options)
+                else:
+                    self.assertFalse(e.options)
+                    e.fields["retail_price"].set("7.20")
+                    e.fields["retail_unit"].set("元/公斤")
                     e.fields["note"].set("园方已核对")
                 e.calculate(True)
                 self.assertEqual(review.rows[pos].result.limit, Decimal(upper))
@@ -274,7 +414,9 @@ class DesktopReviewTests(unittest.TestCase):
         self.assertIsNone(s["N4"].comment)
         self.assertEqual(s["N5"].value, "园方已核对")
         self.assertEqual((s["F4"].value, s["F4"].hyperlink.target), (5.08, LINKS[MON]))
-        self.assertEqual(s["F5"].hyperlink.target, LINKS[MON])
+        self.assertEqual(s["F5"].value, 3.6)
+        self.assertIsNone(s["F5"].hyperlink)
+        self.assertIn("大润发优鲜（手工录入）：7.20 元/公斤", s["F5"].comment.text)
         self.assertIsNone(s["F6"].hyperlink)
         self.assertIn("MAX(0", s["M4"].value)
         self.assertIsNone(s["G6"].value)

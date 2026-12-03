@@ -13,7 +13,7 @@ from pathlib import Path
 import requests
 from PIL import Image, ImageOps
 
-from receipt import Receipt, ReceiptItem, clean_item_name
+from receipt import Receipt, ReceiptItem, clean_item_name, labeled_date, photo_date_hint, recognize
 
 MODEL = "deepseek-flash"
 ENDPOINT = "https://api.deepseek.com/chat/completions"
@@ -170,4 +170,22 @@ def recognize_deepseek(path: str | Path, api_key: str) -> Receipt:
         raise DeepSeekError("DeepSeek 返回的识别响应格式无效。") from None
     if not isinstance(content, str) or not content.strip():
         raise DeepSeekError("DeepSeek 返回了空的识别结果，请重新识别。")
-    return _parse(content, path)
+    receipt = _parse(content, path)
+    photo_day = photo_date_hint(path)
+    day = receipt.date
+    if day and photo_day and (day.month, day.day) == (photo_day.month, photo_day.day) and day.year != photo_day.year:
+        # A matching receipt number and printed header date independently identify the same ticket.
+        # An old receipt may have been photographed today, so the filename alone never overrides it.
+        try:
+            local = recognize(path)
+        except Exception:
+            local = None
+        printed = None
+        if local and receipt.number and receipt.number == local.number and local.date == labeled_date(local.text):
+            printed = local.date
+        if printed == photo_day:
+            receipt.date = printed
+            receipt.warnings.append(f"云端读作 {day}，已按本机重读的同单号票面日期 {printed} 更正，请核对原图。")
+        elif printed != day:
+            receipt.warnings.append(f"票据识别日期 {day} 与照片文件名的年份不同，请核对票面年份。")
+    return receipt

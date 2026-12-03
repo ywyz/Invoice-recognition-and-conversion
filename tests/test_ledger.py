@@ -9,7 +9,7 @@ from pathlib import Path
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
 
-from ledger import DEFAULT_RULES, FACE_VALUE_RULE, LedgerRow, evaluate, export_statistics, export_workbook, infer_rule, recommend
+from ledger import DEFAULT_RULES, FACE_VALUE_RULE, LedgerRow, RetailQuote, evaluate, export_statistics, export_workbook, infer_rule, recommend
 from prices import PriceRow
 from receipt import Receipt, ReceiptItem
 
@@ -19,6 +19,20 @@ def food(name, qty, price, unit="斤", spec=""):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_retail_price_is_independent_of_bulletin_and_uses_original_unit(self):
+        fruit = food("冬枣", "2", "14", "公斤")
+        bulletin = PriceRow("冬枣", "", "元/斤", D(999))
+        quote = RetailQuote(D("18"), "元/公斤")
+        e = evaluate(fruit, "润思达", "润思达水果", DEFAULT_RULES, bulletin, retail_quote=quote)
+        self.assertEqual((e.market_price, e.limit, e.quantity, e.price, e.status),
+                         (D(9), D("7.11"), D(4), D(7), "√"))
+        pending = evaluate(fruit, "润思达", "润思达水果", DEFAULT_RULES, bulletin)
+        self.assertEqual((pending.market_price, pending.limit, pending.status), (None, None, "待核"))
+        official = evaluate(fruit, "润思达", "蔬菜", DEFAULT_RULES, bulletin, retail_quote=quote)
+        self.assertEqual((official.market_price, official.retail_quote), (D(999), None))
+        incompatible = evaluate(replace(fruit, unit="箱"), "福汇", "福汇水果", DEFAULT_RULES, retail_quote=quote)
+        self.assertEqual((incompatible.market_price, incompatible.status), (None, "待核"))
+
     def test_fractional_limit_and_no_offset(self):
         items = [food("青椒", "2", "2.93"), food("土豆", "29", "1.80")]
         values = [
@@ -54,6 +68,35 @@ class ComparisonTests(unittest.TestCase):
             evaluate(bread, "天天", "约定价", DEFAULT_RULES, contract_price="8.75").excess, D("1.00")
         )
         self.assertEqual(infer_rule("进口香蕉", "海安润思达食品有限公司"), "润思达水果")
+
+    def test_real_milk_ticket_uses_volume_printed_in_product_name(self):
+        item = food("一鸣鲜牛奶200ml/瓶", "181", "2.18", "瓶")
+        for supplier in ("南通月日源食品有限公司", "月日源", "日日源食品有限公司", "日源食品有限公司"):
+            with self.subTest(supplier=supplier):
+                rule = infer_rule(item.name, supplier)
+                self.assertEqual(rule, "月日源牛奶")
+                e = evaluate(item, supplier, rule, DEFAULT_RULES)
+                self.assertEqual((e.limit, e.status, e.total, e.excess), (D("2.18"), "√", D("394.58"), D(0)))
+        self.assertEqual(infer_rule("其他品牌鲜牛奶", "日源食品有限公司"), FACE_VALUE_RULE)
+        for name, spec in (("一鸣鲜牛奶", ""), ("一鸣鲜牛奶200ml/瓶", "250ml/瓶"),
+                           ("一鸣鲜牛奶200ml/袋", ""), ("一鸣鲜牛奶", "180-200ml"),
+                           ("一鸣鲜牛奶", "200ml×12瓶")):
+            with self.subTest(name=name, spec=spec):
+                e = evaluate(replace(item, name=name, spec=spec), "月日源", "月日源牛奶", DEFAULT_RULES)
+                self.assertEqual((e.limit, e.excess, e.status), (None, None, "待核"))
+        same = replace(item, spec="０．２Ｌ／瓶")
+        self.assertEqual(evaluate(same, "月日源", "月日源牛奶", DEFAULT_RULES).limit, D("2.18"))
+
+    def test_default_rules_for_fruit_vegetables_seafood_and_uncontracted_food(self):
+        for product, supplier, expected in (
+            ("茭白", "福汇", "蔬菜"), ("西兰花", "润思达", "蔬菜"), ("鸡毛菜", "福汇", "蔬菜"),
+            ("冬枣", "南通福汇经贸有限公司", "福汇水果"), ("冬枣", "海安润思达食品有限公司", "润思达水果"),
+            ("红心柚", "福汇", "福汇水果"), ("白条虾", "月日源", "水产"), ("虾仁", "月日源", "虾仁"),
+            ("牛奶面包", "月日源", FACE_VALUE_RULE), ("香蕉味饼干", "润思达", FACE_VALUE_RULE),
+            ("未约定的品名", "福汇", FACE_VALUE_RULE), ("冬枣", "另一供应商", FACE_VALUE_RULE),
+        ):
+            with self.subTest(product=product, supplier=supplier):
+                self.assertEqual(infer_rule(product, supplier), expected)
 
     def test_ceiling_candidate_selection(self):
         banana = [PriceRow("香蕉", "进口一级", "元/500克", D(p)) for p in ("3.00", "3.52", "3.55")]

@@ -131,6 +131,27 @@ def _date(text):
     return None
 
 
+def labeled_date(text):
+    """Prefer delivery dates printed on the foreground header to other dates in the photo."""
+    for labels in (r"送货日期|配送日期|配送时间|交货日期", r"订单日期|下单日期|单据日期|出库日期|发货日期"):
+        for match in re.finditer(rf"(?:{labels})[：:\s]*(20\d{{2}}[年./-]\d{{1,2}}[月./-]\d{{1,2}})", text):
+            if day := _date(match[1]):
+                return day
+    return None
+
+
+def photo_date_hint(source):
+    # Dates in camera or WeChat filenames can prompt a check, but cannot date a receipt.
+    match = re.match(r"(?:微信图片[_-]?|IMG[_-]|PXL[_-])((?:20)\d{6})(?=\d{6}|[_ .-]|$)",
+                     Path(source).stem, re.IGNORECASE)
+    if match:
+        try:
+            return date.fromisoformat(match[1])
+        except ValueError:
+            pass
+    return None
+
+
 def parse_tokens(tokens: list[Token], source="") -> Receipt:
     result = Receipt(source=str(source), text="\n".join(t.text for t in tokens))
     heads = _headers(tokens)
@@ -152,6 +173,7 @@ def parse_tokens(tokens: list[Token], source="") -> Receipt:
         ("福汇", "福汇经贸"),
         ("月日源", "月日源"),
         ("天食品科技", "天天食品"),
+        ("天天食品", "天天食品"),
         ("江苏省苏食", "苏食肉品"),
         ("肉类-苏食", "苏食肉品"),
     )
@@ -160,7 +182,7 @@ def parse_tokens(tokens: list[Token], source="") -> Receipt:
             if marker in line:
                 result.supplier = supplier
     header_text = "\n".join(preamble)
-    result.date = _date(header_text)
+    result.date = labeled_date(header_text) or _date(header_text)
     group_text = "\n".join(
         t.text for t in tokens if -9 * h < level(t) < 2.7 * h and not re.match(r"教师[：:]", t.text)
     )
@@ -267,6 +289,11 @@ def parse_tokens(tokens: list[Token], source="") -> Receipt:
         result.items.append(item)
     if not result.items:
         result.warnings.append("未识别出有效明细，请对照原图补录。")
+    if not result.supplier and any("一鸣" in item.name for item in result.items):
+        alias = re.search(r"(?:^|[：:\s])((?:南通)?日{1,2}源食品有限公司)(?=$|[\s（(]|销售单|出库单|送货单|配送单)",
+                          header_text, re.M)
+        if alias:
+            result.supplier = alias[1]
     if not result.date or not result.group or not result.supplier:
         result.warnings.append("请核对票据日期、供应商和用餐对象。")
     total_match = re.search(r"整单合计[：:]([\d.]+)", result.text)

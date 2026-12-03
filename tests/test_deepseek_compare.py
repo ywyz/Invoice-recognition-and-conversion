@@ -6,6 +6,7 @@ from decimal import Decimal
 from tkinter import ttk
 
 from deepseek_compare import apply_differences, differences, match_items, review_suggestion
+from ledger import RetailQuote
 from receipt import Receipt, ReceiptItem
 from review import Draft
 
@@ -24,6 +25,16 @@ def suggestion(drafts, items, **header):
 
 
 class CompareTests(unittest.TestCase):
+    def test_new_delivery_date_invalidates_manual_retail_quote(self):
+        quote = RetailQuote(Decimal("12.80"), "元/斤")
+        drafts = [replace(d, rule="福汇水果", retail_quote=quote, official_name="", official_url="")
+                  for d in fixture(("冬枣", "香蕉"))]
+        ai = suggestion(drafts, [d.item for d in drafts], date=date(2026, 11, 18))
+        matched = match_items(drafts, ai)
+        after = apply_differences(drafts, ai, differences(drafts, ai, matched), matched)
+        self.assertTrue(all(d.retail_quote is None and not d.confirmed for d in after))
+        self.assertTrue(all(d.retail_quote is quote for d in drafts))
+
     def test_field_acceptance_preserves_confirmed_rows_and_typed_edits(self):
         drafts = fixture()
         # Editor keeps edited item on Draft; Receipt.items may still hold the OCR snapshot.
