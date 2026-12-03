@@ -20,16 +20,16 @@ def food(name, qty, price, unit="斤", spec=""):
 
 
 class ComparisonTests(unittest.TestCase):
-    def test_retail_price_is_independent_of_bulletin_and_uses_original_unit(self):
+    def test_unlisted_fruit_uses_retail_unit_and_listed_fruit_uses_public_price(self):
         fruit = food("冬枣", "2", "14", "公斤")
         bulletin = PriceRow("冬枣", "", "元/斤", D(999))
         quote = RetailQuote(D("18"), "元/公斤")
-        e = evaluate(fruit, "润思达", "润思达水果", DEFAULT_RULES, bulletin, retail_quote=quote)
+        e = evaluate(fruit, "润思达", "润思达水果", DEFAULT_RULES, retail_quote=quote)
         self.assertEqual((e.market_price, e.limit, e.quantity, e.price, e.status),
                          (D(9), D("7.11"), D(4), D(7), "√"))
-        pending = evaluate(fruit, "润思达", "润思达水果", DEFAULT_RULES, bulletin)
+        pending = evaluate(fruit, "润思达", "润思达水果", DEFAULT_RULES)
         self.assertEqual((pending.market_price, pending.limit, pending.status), (None, None, "待核"))
-        official = evaluate(fruit, "润思达", "蔬菜", DEFAULT_RULES, bulletin, retail_quote=quote)
+        official = evaluate(fruit, "润思达", "润思达水果", DEFAULT_RULES, bulletin, retail_quote=quote)
         self.assertEqual((official.market_price, official.retail_quote), (D(999), None))
         incompatible = evaluate(replace(fruit, unit="箱"), "福汇", "福汇水果", DEFAULT_RULES, retail_quote=quote)
         self.assertEqual((incompatible.market_price, incompatible.status), (None, "待核"))

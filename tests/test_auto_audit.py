@@ -84,6 +84,59 @@ class AutoAuditTests(unittest.TestCase):
         self.assertIn("单价", issue)
         self.assertEqual((unresolved.result.price, unresolved.result.total), (None, D(10)))
 
+    def test_fruit_retail_requires_bulletin_and_yields_to_published_variety(self):
+        quote = RetailQuote(D("12"), "元/斤")
+        apple = replace(self.line, item=replace(self.line.item, name="红富士苹果"), retail_quote=quote)
+        previously_reviewed = self.review.batch_line(apple, "福汇水果")
+        self.assertEqual(previously_reviewed.result.market_price, D("12"))
+        self.store.cached_for_delivery.return_value = None
+        pending, issue = self.review.preview_line(previously_reviewed)
+        self.assertIn("获取或导入", issue)
+        self.assertIsNone(pending.result.limit)
+        self.assertFalse(pending.confirmed)
+        self.assertIsNone(pending.result.retail_quote)
+        self.assertEqual(apple.retail_quote, quote)
+        official = PriceRow("苹果", "红富士一级，直径75-80mm", "元/500克", D("7.96"))
+        current = replace(self.bulletin, rows=(official,))
+        self.review.app.by_delivery[self.day] = current
+        display, issue = self.review.preview_line(previously_reviewed)
+        self.assertFalse(display.confirmed)
+        self.assertEqual((display.official_url, display.result.market_price, display.result.limit, issue),
+                         (current.url, D("7.96"), D("6.368"), ""))
+        self.assertIsNone(display.result.retail_quote)
+        self.review.rows = [previously_reviewed]
+        self.review.refresh = Mock()
+        self.review.price_changed(self.day)
+        self.assertFalse(previously_reviewed.confirmed)
+        self.assertIsNone(previously_reviewed.result)
+        reviewed_apple = self.review.batch_line(previously_reviewed, "福汇水果")
+        self.assertTrue(reviewed_apple.confirmed)
+        self.assertEqual(reviewed_apple.official_url, current.url)
+        self.review.app.by_delivery[self.day] = replace(current, rows=(replace(official, price=D("8.11")),))
+        revised, issue = self.review.preview_line(reviewed_apple)
+        self.assertFalse(revised.confirmed)
+        self.assertEqual((revised.result.market_price, issue), (D("8.11"), ""))
+
+    def test_retail_cannot_bypass_ambiguous_unpriced_or_incompatible_published_fruit(self):
+        banana = replace(self.line, item=replace(self.line.item, name="香蕉"),
+                         retail_quote=RetailQuote(D("2"), "元/斤"))
+        domestic = PriceRow("香蕉", "国产一级", "元/500克", D("2.88"))
+        imported = replace(domestic, spec="进口", price=D("3.85"))
+        offered = replace(self.bulletin, rows=(domestic, imported))
+        for line, bulletin, message in (
+                (banana, offered, "多个"),
+                (replace(banana, item=replace(banana.item, name="进口香蕉", unit="箱")), offered, "单位"),
+                (banana, replace(self.bulletin, rows=(), unpriced_rows=(replace(domestic, price=None),)), "尚无公示均价")):
+            with self.subTest(message=message):
+                self.store.cached_for_delivery.return_value = bulletin
+                display, issue = self.review.preview_line(line)
+                self.assertIn(message, issue)
+                self.assertIsNone(display.result.market_price)
+                self.assertIsNone(display.result.excess)
+                self.assertIsNone(display.result.retail_quote)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.review.batch_line(line, "福汇水果")
+
     def test_manual_quotes_do_not_claim_an_official_source_or_cross_rule_modes(self):
         quote = MarketQuote(D(12), "元/公斤", "当天菜场报价")
         self.assertTrue(quote.compatible_with("斤"))

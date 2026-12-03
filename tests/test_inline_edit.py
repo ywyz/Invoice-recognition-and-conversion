@@ -13,6 +13,7 @@ class InlineEditTests(unittest.TestCase):
     def setUp(self):
         self.review = Review.__new__(Review)
         self.review.app = SimpleNamespace(busy=False, rules=DEFAULT_RULES, by_delivery={}, store=Mock())
+        self.review.app.store.cached_for_delivery.return_value = None
         self.review.refresh = Mock()
         self.receipt = Receipt(date(2026, 12, 3), "润思达", "学生")
         self.review.rows = [Draft(self.receipt, ReceiptItem("冬枣", "斤", Decimal(2), Decimal(8), Decimal(16))),

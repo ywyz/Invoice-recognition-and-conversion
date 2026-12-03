@@ -196,16 +196,17 @@ class App:
             return
         self.active = bulletin
         self.cached.set(bulletin.date.isoformat())
-        self.source.set(f"{bulletin.date} 公示　共 {len(bulletin.rows)} 项　·　查看官方原文")
+        self.source.set(f"{bulletin.date} 公示　共 {len(bulletin.listed_rows)} 项　·　查看官方原文")
         self.draw_prices()
 
     def draw_prices(self):
         self.prices.delete(*self.prices.get_children())
         if self.active:
             query = self.search.get().strip()
-            for item in self.active.rows:
+            for item in self.active.listed_rows:
                 if query in item.name + item.spec:
-                    self.prices.insert("", "end", values=(item.name, item.spec, item.unit, str(item.price)))
+                    price = str(item.price) if item.price is not None else "暂无均价"
+                    self.prices.insert("", "end", values=(item.name, item.spec, item.unit, price))
 
     def assign(self, day, bulletin):
         previous = self.by_delivery.get(day)
@@ -214,7 +215,7 @@ class App:
         self.display(bulletin)
         if previous != bulletin:
             self.review.price_changed(day)
-        self.status.set(f"送货日 {day} 已采用 {bulletin.date} 公示，共 {len(bulletin.rows)} 项。")
+        self.status.set(f"送货日 {day} 已采用 {bulletin.date} 公示，共 {len(bulletin.listed_rows)} 项。")
 
     def fetch_day(self):
         day = self.delivery_day()
@@ -236,12 +237,12 @@ class App:
     def sync_price_cache(self, prior):
         for day, old in prior.items():
             current = self.store.cached_for_delivery(day)
-            if current != old:
-                self.review.price_changed(day)
             if current:
                 self.by_delivery[day] = current
             else:
                 self.by_delivery.pop(day, None)
+            if current != old:
+                self.review.price_changed(day)
         self.refresh_cache()
         if self.active:
             self.display(self.store.get(self.active.date))
@@ -262,10 +263,11 @@ class App:
                     continue
                 current = self.store.cached_for_delivery(day)
                 if prior != current or (prior is None and current is None):
-                    self.by_delivery.pop(day, None)
-                    self.review.price_changed(day)
                     if current:
                         self.by_delivery[day] = current
+                    else:
+                        self.by_delivery.pop(day, None)
+                    self.review.price_changed(day)
             self.refresh_cache()
             self.display(bulletin)
             self.status.set("公示已保存。选择送货日期后点“用于该送货日”。")
@@ -299,12 +301,13 @@ class App:
     def build_settings(self):
         self.rules = {**DEFAULT_RULES, **self.settings.get("rules", {})}
         for name in FRUIT_RULES:
-            self.rules[name] = {**self.rules[name], "mode": "retail"}
+            self.rules[name] = {**self.rules[name], "mode": "fruit"}
         ttk.Label(self.config_tab, text="核价规则").pack(anchor="w")
         self.rule_list = table(self.config_tab, [("name","规则",250),("mode","计算方式",250),
                                                  ("value","系数 / 固定价",180)], 10)
         self.rule_labels = {"ratio":"公示均价 × 系数", "milk":"每 100 毫升", "fixed":"固定上限",
                             "contract":"园方约定价", "receipt":"按票面金额结算",
+                            "fruit":"当期公示优先，无匹配用大润发优鲜价 × 系数",
                             "retail":"大润发优鲜市场价 × 系数"}
         self.show_rules()
         self.rule_list.bind("<Double-1>", lambda _: self.change_rule())

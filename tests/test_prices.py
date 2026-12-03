@@ -55,6 +55,8 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(result.rows[2].name, "香蕉")
         self.assertEqual(result.rows[2].spec, "进口")
         self.assertEqual(len(result.rows), 3)
+        self.assertEqual(len(result.listed_rows), 4)
+        self.assertEqual([(row.name, row.price) for row in result.unpriced_rows], [("缺价商品", None)])
         self.assertEqual(parse_bulletin(bulletin(MON)).rows[0].price, Decimal("5.08"))
 
     def test_date_and_origin_must_match(self):

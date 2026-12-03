@@ -40,7 +40,7 @@ class PriceRow:
     name: str
     spec: str
     unit: str
-    price: Decimal
+    price: Decimal | None
 
 
 @dataclass(frozen=True)
@@ -48,6 +48,12 @@ class Bulletin:
     date: date
     url: str
     rows: tuple[PriceRow, ...]
+    unpriced_rows: tuple[PriceRow, ...] = ()
+
+    @property
+    def listed_rows(self):
+        """Include listed varieties whose official average is blank."""
+        return self.rows + self.unpriced_rows
 
 
 @dataclass(frozen=True)
@@ -193,7 +199,7 @@ def parse_bulletin(data, source_url=None, expected_date=None):
     published = dates.pop()
     if expected_date is not None and published != expected_date:
         raise PriceError("正文公示日期与栏目列出的日期不一致。")
-    rows = []
+    rows, unpriced_rows = [], []
     for table in soup.find_all("table"):
         columns = None
         for cells in _expanded_rows(table):
@@ -207,14 +213,17 @@ def parse_bulletin(data, source_url=None, expected_date=None):
             if columns is None or max(columns) >= len(cells):
                 continue
             name, spec, unit, price = (cells[i].strip() for i in columns)
-            if not name or not unit.startswith("元") or price in ("", "-", "—", "/", "…", "暂无"):
+            if not name or not unit.startswith("元"):
+                continue
+            if price in ("", "-", "—", "/", "…", "暂无"):
+                unpriced_rows.append(PriceRow(name, spec, unit, None))
                 continue
             if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", price) or Decimal(price) <= 0:
                 raise PriceError(f"“{name}”的公示平均价无法确认，请检查网页。")
             rows.append(PriceRow(name, spec, unit, Decimal(price)))
-    if not rows:
+    if not rows and not unpriced_rows:
         raise PriceError("未读到包含商品、规格/等级、计量单位、平均价的官方价格表。")
-    return Bulletin(published, url, tuple(rows))
+    return Bulletin(published, url, tuple(rows), tuple(unpriced_rows))
 
 
 def _catalog_links(soup, base):
@@ -507,7 +516,7 @@ class PriceStore:
             existing = db.execute("SELECT url,html FROM bulletins WHERE day=?", (day.isoformat(),)).fetchone()
             if existing:
                 local = parse_bulletin(existing[1], existing[0], day)
-                if urlsplit(local.url).path != urlsplit(bulletin.url).path or local.rows != bulletin.rows:
+                if urlsplit(local.url).path != urlsplit(bulletin.url).path or local.listed_rows != bulletin.listed_rows:
                     raise PriceError(f"{day} 的原文地址或均价表与本机内容冲突，请核对官方原文。")
             else:
                 self._save_article(db, bulletin, raw)

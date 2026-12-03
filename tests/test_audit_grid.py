@@ -129,21 +129,10 @@ class EditableAuditGridTests(unittest.TestCase):
         self.assertEqual(self.review.rows[0].item.amount, D("9.10"))
         self.assertEqual(self.tree.selection(), ("0", "1"))
 
-    def test_fruit_market_action_is_manual_and_other_prices_fetch_in_background(self):
+    def test_fruit_fetches_bulletin_then_opens_retail_only_for_unlisted_variety(self):
         self.add("冬枣")
-        self.add("小葱")
+        self.add("进口香蕉")
         self.review.refresh(0)
-        with patch.object(self.app.store, "fetch") as fetch:
-            self.review.fetch_current_price()
-            self.assertEqual(self.grid.edit_field, "market_price")
-            self.assertEqual(self.grid.edit_source.get(), "大润发优鲜")
-            self.grid.value.set("7.20")
-            self.grid.edit_unit.set("元/公斤")
-            self.assertTrue(self.grid.commit())
-            fetch.assert_not_called()
-        self.assertEqual(self.tree.set("0", "market_price"), "7.2 元/公斤")
-        self.assertIn("大润发优鲜", self.tree.set("0", "source"))
-        self.tree.selection_set("1")
         def fetch_day(_):
             path = self.app.home / "fetched.html"
             path.write_bytes(bulletin(MON))
@@ -157,4 +146,18 @@ class EditableAuditGridTests(unittest.TestCase):
                 time.sleep(.01)
             self.assertFalse(self.app.busy)
             fetch.assert_called_once_with(TUE)
-        self.assertEqual(self.tree.set("1", "market_price"), "5.08 元/斤")
+        self.assertEqual(self.grid.edit_field, "market_price")
+        self.assertEqual(self.grid.edit_source.get(), "大润发优鲜")
+        self.grid.value.set("7.20")
+        self.grid.edit_unit.set("元/公斤")
+        self.assertTrue(self.grid.commit())
+        self.assertEqual(self.tree.set("0", "market_price"), "7.2 元/公斤")
+        self.assertIn("大润发优鲜", self.tree.set("0", "source"))
+        self.tree.selection_set("1")
+        with patch.object(self.app.store, "fetch", side_effect=AssertionError("unexpected network")):
+            self.review.fetch_current_price()
+        self.assertEqual(self.tree.set("1", "market_price"), "3.52 元/斤")
+        self.assertIn("公示", self.tree.set("1", "source"))
+        self.grid.begin_edit(1, "market_price")
+        self.assertIsNone(self.grid.edit_field)
+        self.assertIn("采用当期公示", self.app.status.get())

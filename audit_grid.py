@@ -38,11 +38,15 @@ def row_values(draft, displayed, reason, bulletin):
             published = getattr(bulletin, "date", None)
             origin = f"{published} 公示" if published else "发改委公示"
             source = f"{origin} · {displayed.official_name}"
+    elif displayed.official_name:
+        source = f"发改委公示 · {displayed.official_name}"
+    elif draft.retail_quote and draft.retail_quote.applies_to("fruit") and reason:
+        source = f"备用报价 {decimal_text(draft.retail_quote.price)} {draft.retail_quote.unit}（尚未采用）"
     if result.limit is not None:
         cap = f"{decimal_text(result.limit)} 元/{result.unit}"
-    state = "已核对" if draft.confirmed else "自动试算"
+    state = "已核对" if displayed.confirmed else "自动试算"
     if reason:
-        state = ("已核对票面 · " if draft.confirmed else "待核 · ") + reason
+        state = ("已核对票面 · " if displayed.confirmed else "待核 · ") + reason
     return (
         item.name, decimal_text(item.quantity), item.unit, decimal_text(item.price),
         decimal_text(item.amount), market, cap, decimal_text(result.total), decimal_text(result.excess), result.status, state,
@@ -237,9 +241,13 @@ class AuditGrid:
         draft = self.review.rows[index]
         displayed = self.displayed[index]
         mode = self.review.app.rules.get(displayed.rule, {}).get("mode")
-        if field == "market_price" and mode not in ("ratio", "retail"):
-            self.review.app.status.set("当前规则不使用市场价。可在规则列修改核价方式。")
-            return
+        if field == "market_price":
+            if mode not in ("ratio", "retail", "fruit"):
+                self.review.app.status.set("当前规则不使用市场价。可在规则列修改核价方式。")
+                return
+            if mode == "fruit" and (hint := self.review.fruit_price_edit_hint(draft)):
+                self.review.app.status.set(hint)
+                return
         self.show_cell(index, field)
         self.tree.selection_set(str(index))
         self.tree.focus(str(index))
@@ -250,18 +258,18 @@ class AuditGrid:
         ttk.Label(self.tray, text=f"第 {index+1} 行 · {self.labels[field]}").pack(side="left", padx=(0, 6))
         self.edit_unit = self.edit_source = None
         if field == "market_price":
-            quote = displayed.retail_quote
+            quote = draft.retail_quote if mode == "fruit" else displayed.retail_quote
             result = displayed.result
             initial = decimal_text(quote.price if quote else result.market_price)
             default_unit = quote.unit if quote else f"元/{result.unit or draft.item.unit or '斤'}"
             self.edit_unit = tk.StringVar(self.tray, value=default_unit)
             units = list(dict.fromkeys([default_unit, "元/斤", "元/公斤", "元/克", "元/个", "元/袋", "元/盒", "元/箱"]))
             ttk.Combobox(self.tray, textvariable=self.edit_unit, values=units, width=9).pack(side="left")
-            source = "大润发优鲜" if mode == "retail" else getattr(quote, "source", "手工市场价")
+            source = "大润发优鲜" if mode in ("fruit", "retail") else getattr(quote, "source", "手工市场价")
             self.edit_source = tk.StringVar(self.tray, value=source)
             ttk.Label(self.tray, text="来源").pack(side="left", padx=(8, 3))
             ttk.Entry(self.tray, textvariable=self.edit_source, width=15,
-                      state="readonly" if mode == "retail" else "normal").pack(side="left")
+                      state="readonly" if mode in ("fruit", "retail") else "normal").pack(side="left")
         self.value = tk.StringVar(self.tree, value=initial)
         if field in ("group", "rule"):
             choices = ("学生", "教职工") if field=="group" else tuple(self.review.app.rules)

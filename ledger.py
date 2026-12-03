@@ -23,6 +23,12 @@ from receipt import Receipt, ReceiptItem, number
 
 FACE_VALUE_RULE = "票面金额100%"
 FRUIT_RULES = {"润思达水果": "0.79", "福汇水果": "0.80"}
+_FRUIT_NAMES = (
+    "香蕉", "苹果", "富士", "橘", "橙", "葡萄", "阳光玫瑰", "猕猴桃", "梨", "西瓜", "哈密瓜",
+    "桃", "草莓", "火龙果", "冬枣", "鲜枣", "桔", "柑", "柚", "桂圆", "圣女果", "小番茄", "芒果",
+    "蓝莓", "荔枝", "提子", "车厘子", "甜瓜", "山竹", "菠萝", "凤梨", "榴莲", "石榴", "枇杷", "柿子",
+)
+_PROCESSED_FRUIT = re.compile(r"汁|醋|酱|果干|片|罐头|果脯|果冻|果泥|果味|果饮|饮料|冻干|葡萄干|(?:干|粉|味)$")
 DEFAULT_RULES = {
     name: {"mode": "ratio", "value": value}
     for name, value in [
@@ -38,7 +44,7 @@ DEFAULT_RULES = {
 }
 DEFAULT_RULES.update(
     {
-        **{name: {"mode": "retail", "value": value} for name, value in FRUIT_RULES.items()},
+        **{name: {"mode": "fruit", "value": value} for name, value in FRUIT_RULES.items()},
         "月日源牛奶": {"mode": "milk", "value": "1.09"},
         "月日源酸奶": {"mode": "milk", "value": "1.15"},
         "天天牛奶": {"mode": "milk", "value": "1.11"},
@@ -112,36 +118,9 @@ def infer_rule(name, supplier):
     ):
         if food in n:
             return key
-    if any(
-        f in n
-        for f in (
-            "香蕉",
-            "苹果",
-            "橘",
-            "橙",
-            "葡萄",
-            "猕猴桃",
-            "梨",
-            "西瓜",
-            "哈密瓜",
-            "桃",
-            "草莓",
-            "火龙果",
-            "冬枣",
-            "鲜枣",
-            "桔",
-            "柑",
-            "柚",
-            "桂圆",
-            "圣女果",
-            "芒果",
-            "蓝莓",
-            "荔枝",
-            "提子",
-            "车厘子",
-            "甜瓜",
-        )
-    ):
+    if any(fruit in n for fruit in _FRUIT_NAMES):
+        if _PROCESSED_FRUIT.search(n):
+            return FACE_VALUE_RULE
         return fruit_rule_for_supplier(supplier) or FACE_VALUE_RULE
     if any(
         f in n
@@ -208,6 +187,55 @@ def _food(s):
     for a, b in _ALIASES.items():
         name = name.replace(a, b)
     return name
+
+
+def _fruit_text(text):
+    text = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return (text.replace("小番茄", "圣女果").replace("橘", "桔").replace("桔子", "桔")
+            .replace("橙子", "橙").replace("毫米", "mm").replace("新鲜", "").replace("散装", ""))
+
+
+def _fruit_terms(text):
+    for term in re.split(r"[\s，,、;；:：()（）【】\[\]/＊*]+", _fruit_text(text)):
+        if not term or re.fullmatch(r"散称|散称重|称重|按斤称|(?:\d+(?:\.\d+)?)?(?:公斤|千克|克|斤|kg|g|箱|盒|袋|个|份|件)装?", term):
+            continue
+        # Tickets may print “一级红富士” while the source prints “红富士一级”.
+        yield from (part for part in re.split(r"(国产|进口|有机|[特一二三]级)", term) if part)
+
+
+def _fruit_term_matches(term, name, grade):
+    # A bulletin may put the fruit in the name and its cultivar/origin in its grade,
+    # or may use a cultivar as its name. Every ticket qualifier must be accounted for.
+    if term in name or term in grade:
+        return True
+    if name in term:
+        before, after = term.split(name, 1)
+        return before in grade and after in grade
+    return False
+
+
+def fruit_candidates(name, spec, reference, bulletin_rows, *, reference_unit=None):
+    """Match product and variety across the published name and specification fields.
+
+    A printed reference price can never establish a variety. Keep all varieties
+    consistent with the ticket, including those with a unit that needs review.
+    """
+    name_terms = tuple(_fruit_terms(name))
+    if not name_terms or _PROCESSED_FRUIT.search(_compact(name)):
+        return []
+    wanted = (*name_terms, *_fruit_terms(spec))
+    matches = []
+    for row in bulletin_rows:
+        canonical = _compact(_fruit_text(row.name))
+        if _PROCESSED_FRUIT.search(_compact(row.name)):
+            continue
+        if not any(fruit in row.name for fruit in _FRUIT_NAMES) and canonical not in name_terms:
+            continue
+        # “非新疆库尔勒香梨” explicitly excludes that cultivar/origin.
+        grade = _compact(_fruit_text(row.spec)).partition("非")[0]
+        if canonical and all(_fruit_term_matches(term, canonical, grade) for term in wanted):
+            matches.append(row)
+    return matches
 
 
 def _unit(s):
@@ -313,7 +341,7 @@ class RetailQuote(MarketQuote):
     source: str = field(default="大润发优鲜", init=False)
 
     def applies_to(self, mode):
-        return mode == "retail"
+        return mode in ("fruit", "retail")
 
 
 @dataclass(frozen=True)
@@ -368,17 +396,19 @@ def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=Non
     price = price / factor if price is not None else None
     rule = rules.get(rule_key, {})
     mode, value = rule.get("mode"), number(rule.get("value"))
-    if retail_quote is not None and not retail_quote.applies_to(mode):
+    # A listed fruit cannot use a supermarket quote even if its bulletin price is blank.
+    if retail_quote is not None and (not retail_quote.applies_to(mode)
+                                      or (mode == "fruit" and market_price is not None)):
         retail_quote = None
     if retail_quote:
         market_price, market_unit = retail_quote.price, retail_quote.unit
     elif mode == "retail":
         market_price = market_unit = None
     elif hasattr(market_price, "unit"):
-        market_unit, market_price = market_price.unit, market_price.price
-    official_unit, official_factor = _unit(market_unit or unit)
+        market_unit, market_price = market_price.unit or "", market_price.price
+    official_unit, official_factor = _unit(unit if market_unit is None else market_unit)
     market = number(market_price)
-    market = market / official_factor if market and market > 0 and official_unit == unit else None
+    market = market / official_factor if market and market > 0 and official_unit and official_unit == unit else None
     if mode == "receipt":
         if price is None and amount is not None and quantity is not None and quantity > 0:
             price = amount / quantity
@@ -388,7 +418,7 @@ def evaluate(item, supplier, rule_key, rules, market_price=None, market_unit=Non
         return Evaluation(rule_key, unit, quantity, price, None, None, price, "√", _money(amount),
                           Decimal(0), Decimal(0))
     ratio = limit = None
-    if mode in ("ratio", "retail") and value and value > 0:
+    if mode in ("ratio", "fruit", "retail") and value and value > 0:
         ratio = value
         if market is not None:
             limit = market * ratio
