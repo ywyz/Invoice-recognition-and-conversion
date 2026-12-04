@@ -9,4 +9,5 @@ dist/
 *.pfx
 *.p12
 *.xlsx
+!assets/statistics-template.xlsx
 *.sqlite3

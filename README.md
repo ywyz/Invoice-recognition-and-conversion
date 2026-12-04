@@ -10,7 +10,12 @@ Windows 桌面工具，从送货单、销售单、出库单照片提取商品明
 2. **在列表直接改明细。** 双击品名、数量、单位、送货单价、票面金额、核价规则或备注等单元格，修改后按 Enter 或点“保存”，按 Esc 可取消。送货日期、供应商、分表和单号属于整张票，修改后会同步到同票各行。列表随即更新核价上限、超出金额和达标结果，缺少依据时显示待核原因。
 3. **获取或填写市场价。** 选中一行点“获取当前行市价”，整批取价点“获取本批公示”。送货日优先采用前一自然日的发改委公示，遇已核实的停发日沿用此前最近一期。本机有缓存时可离线核价。红富士苹果等当期已公示的水果采用公示均价。有多个候选规格时，点右侧“核对”选择。冬枣等当期未公示的水果，可双击“市场价”录入大润发优鲜报价和单位。
 4. **查看原图或人工核对。** 点该行右侧“核对”，可对照原图、修改票面字段，点“手工选择其他公示品种”搜索当期价格，最后点“确认这一行”。可用 Ctrl、Shift 或“全选”选中多行，再点“批量核对”，预览后点“确认可核对行”。“批量删除”会提示确认所选行数。
-5. **随时导出。** 点“导出统计表”生成含本批全部明细的 `.xlsx`。已人工核对、仅自动试算和资料不足的行均可导出。表中列出核对状态、待核原因和票面金额，待核行的超出金额留空。有学生、教职工信息的行进入相应分表，用餐对象缺失或未识别的行进入“待分表”。备注保留手工填写的内容，点击采用的公示均价可查看发改委原文。
+5. **按园方原表导出。** 点“导出统计表”，选择保存位置即可。程序内置空白的《食材价格下浮统计表》，保留“学生”和“教职工”两张分表的原有标题、计价说明和从“序号”到“备注”的 14 栏。每张分表按实际行数设置打印区域，一页宽可印全 14 栏。用餐对象缺失的明细进入“待分表”。
+6. **查看导出明细。** 核对完成、仅自动核价和资料不足的行都可以导出。将鼠标停在品名单元格上，可在批注中查看核对状态、待核原因和票面金额。待核行的超出金额留空，“备注”保留手工填写的内容。点击有链接的市场价可查看当期发改委原文。
+
+## 本机 OCR 显卡加速
+
+点击“本机识别照片”时，程序会尝试用 DirectML 加载中文 OCR 模型。同一个 Windows x64 安装包可在支持 DirectX 12 的 Intel 核芯显卡、NVIDIA 和 AMD 显卡上使用，无需另装 CUDA。首次识别要加载模型，同一次打开程序时，后续照片会复用这些模型。显卡或驱动无法执行推理时，程序会自动切换到 CPU 继续识别。完成后，窗口底部的状态栏会显示“DirectML 加速”或“CPU”。[DirectML 硬件要求](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html#requirements)
 
 ## 使用 DeepSeek 识别或复核
 
@@ -50,13 +55,20 @@ Windows 桌面工具，从送货单、销售单、出库单照片提取商品明
 
 应用启动时可检查 GitHub 稳定版，在“规则与更新”也可手动检查。新版安装包通过 [GitHub 加速器](https://github.ywyz.tech) 最多四路并行下载。安装前核对 GitHub 给出的文件大小、SHA-256、安装包产品版本和当前程序的 Windows 发布证书。用户确认后启动安装。
 
-源代码运行和测试使用 Python 3.12 x64。在项目目录的 PowerShell 中运行：
+源代码运行和测试使用 Python 3.12 x64。在新的 Windows 虚拟环境中先安装 DirectML 及其他依赖，再单独安装 OCR 前端。前端默认会拉取另一个同名模块的 CPU 运行库，因此第二步需要 `--no-deps`。
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
+.\.venv\Scripts\python -m pip install --no-deps rapidocr-onnxruntime==1.4.4
 .\.venv\Scripts\python -m unittest discover -s tests -v
 .\.venv\Scripts\python app.py
+```
+
+从旧版开发环境升级时，可新建虚拟环境，或先在原虚拟环境执行 `python -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml`，再执行上述两步安装。RapidOCR 的依赖声明使用 CPU 软件包名，所以 `pip check` 可能报告缺少 `onnxruntime`。可用以下命令检查实际加载的运行库，结果应包含 `DmlExecutionProvider` 和 `CPUExecutionProvider`。
+
+```powershell
+.\.venv\Scripts\python -c "import onnxruntime as ort; print(ort.get_available_providers())"
 ```
 
 发布机器还需安装 Windows SDK SignTool、Inno Setup 6，并能访问当前用户证书库中的代码签名私钥。设置 `INVOICE_SIGNER_THUMBPRINT` 后运行：
@@ -73,7 +85,7 @@ py -3.12 -m venv .venv
 ```powershell
 $tag = "v" + (.\.venv\Scripts\python -c "from version import VERSION; print(VERSION)")
 git tag -a $tag -m $tag
-git push --atomic origin main $tag
+git push --atomic origin HEAD $tag
 gh release create $tag dist/InvoiceSetup.exe --verify-tag --draft --title $tag --notes-file release-notes.md
 gh release view $tag --json assets
 Get-FileHash dist/InvoiceSetup.exe -Algorithm SHA256

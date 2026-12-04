@@ -7,10 +7,14 @@ from decimal import Decimal as D
 from pathlib import Path
 from unittest.mock import patch
 
+import ledger
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
 
-from ledger import DEFAULT_RULES, FACE_VALUE_RULE, LedgerRow, RetailQuote, evaluate, export_statistics, export_workbook, infer_rule, recommend
+from ledger import (
+    DEFAULT_RULES, FACE_VALUE_RULE, STATISTICS_TEMPLATE, LedgerRow, RetailQuote, evaluate,
+    export_statistics, export_workbook, infer_rule, recommend,
+)
 from prices import PriceRow
 from receipt import Receipt, ReceiptItem
 
@@ -180,8 +184,20 @@ class ExportTests(unittest.TestCase):
         self.addCleanup(book.close)
         self.assertEqual(book.sheetnames, ["学生", "教职工"])
         students, staff = book.worksheets
-        self.assertEqual(students.freeze_panes, "E4")
-        self.assertEqual(students.auto_filter.ref, "A3:Q6")
+        self.assertIsNone(students.freeze_panes)
+        self.assertIsNone(students.auto_filter.ref)
+        self.assertEqual(students.max_column, 14)
+        self.assertEqual(students.print_area, "'学生'!$A$1:$N$6")
+        self.assertEqual(staff.print_area, "'教职工'!$A$1:$N$4")
+        for sheet in (students, staff):
+            self.assertEqual(sheet.page_setup.orientation, "portrait")
+            self.assertEqual(sheet.page_setup.paperSize, 9)
+            self.assertEqual(sheet.page_setup.fitToWidth, 1)
+            self.assertEqual(sheet.page_setup.fitToHeight, 0)
+            self.assertIsNone(sheet.page_setup.scale)
+            self.assertTrue(sheet.sheet_properties.pageSetUpPr.fitToPage)
+        self.assertIn("核对状态：已人工核对", students["D4"].comment.text)
+        self.assertIn("票面金额：6.65", students["D4"].comment.text)
         self.assertEqual([students[f"A{n}"].value for n in range(4, 7)], [1, 2, 3])
         self.assertEqual([students[f"K{n}"].value for n in range(4, 7)], [6.65, 6.65, 0])
         self.assertIn("G6>=0", students["I6"].value)
@@ -192,12 +208,218 @@ class ExportTests(unittest.TestCase):
         self.assertIsNone(staff["N4"].value)
         self.assertEqual((staff["A4"].value, staff["D4"].value), (1, "草鸡蛋"))
         self.assertIn("E4*F4", staff["G4"].value)
+        self.assertEqual(staff["B4"].number_format, "mm-dd-yy")
+        self.assertEqual(staff["E4"].number_format, "0%")
+        self.assertEqual(staff["G4"].number_format, "0.00_ ")
         original = out.read_bytes()
         with self.assertRaises(FileExistsError):
             export_statistics(out, [row])
         with patch.object(Workbook, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
             export_statistics(out, [row], overwrite=True)
         self.assertEqual(out.read_bytes(), original)
+
+    def test_export_preserves_bundled_template_titles_styles_and_widths(self):
+        item = replace(food("草鸡蛋", "14", "6.87"), amount=D("96.18"))
+        student = LedgerRow(
+            replace(self.receipt, group="学生"), item,
+            evaluate(item, "福汇", "蛋类", DEFAULT_RULES, "8.19"), "模板备注",
+        )
+        out = self.root / "模板样式.xlsx"
+        before = hashlib.sha256(STATISTICS_TEMPLATE.read_bytes()).hexdigest()
+        export_statistics(out, [student, self.row])
+        self.assertEqual(hashlib.sha256(STATISTICS_TEMPLATE.read_bytes()).hexdigest(), before)
+        template = load_workbook(STATISTICS_TEMPLATE)
+        output = load_workbook(out)
+        self.addCleanup(template.close)
+        self.addCleanup(output.close)
+        self.assertEqual(output.sheetnames, template.sheetnames)
+        for produced, source in zip(output, template):
+            self.assertEqual(produced.max_column, source.max_column)
+            self.assertEqual(produced.max_row, source.max_row)
+            self.assertEqual(
+                {str(r) for r in produced.merged_cells.ranges},
+                {str(r) for r in source.merged_cells.ranges},
+            )
+            for row in range(1, 4):
+                for col in range(1, 15):
+                    self.assertEqual(produced.cell(row, col).value, source.cell(row, col).value)
+                    self.assertEqual(produced.cell(row, col)._style, source.cell(row, col)._style)
+            for col in range(1, 15):
+                self.assertEqual(produced.cell(4, col)._style, source.cell(4, col)._style)
+                self.assertEqual(
+                    produced.cell(4, col).number_format, source.cell(4, col).number_format
+                )
+            self.assertEqual(
+                {key: dim.width for key, dim in produced.column_dimensions.items()},
+                {key: dim.width for key, dim in source.column_dimensions.items()},
+            )
+            self.assertEqual(
+                {key: dim.height for key, dim in produced.row_dimensions.items()},
+                {key: dim.height for key, dim in source.row_dimensions.items()},
+            )
+            for attr in ("left", "right", "top", "bottom", "header", "footer"):
+                self.assertEqual(
+                    getattr(produced.page_margins, attr), getattr(source.page_margins, attr)
+                )
+            self.assertEqual(produced.page_setup.orientation, source.page_setup.orientation)
+            self.assertEqual(produced.page_setup.paperSize, source.page_setup.paperSize)
+            self.assertEqual(produced.print_area, f"'{produced.title}'!$A$1:$N$4")
+            self.assertEqual(produced.page_setup.fitToWidth, 1)
+            self.assertEqual(produced.page_setup.fitToHeight, 0)
+            self.assertIsNone(produced.page_setup.scale)
+            self.assertTrue(produced.sheet_properties.pageSetUpPr.fitToPage)
+        students = output["学生"]
+        self.assertEqual(students["N4"].value, "模板备注")
+        self.assertIn("核对状态：已人工核对", students["D4"].comment.text)
+        self.assertIn("票面金额：96.18", students["D4"].comment.text)
+
+    def test_template_ratio_columns_past_general_rows_use_percentage(self):
+        day = date(2026, 12, 3)
+        def row(group):
+            receipt = Receipt(day, "学校供应商", group)
+            item = food("小葱", "2", "3.51")
+            return LedgerRow(receipt, item, evaluate(item, "学校供应商", "蔬菜", DEFAULT_RULES, D(5)))
+
+        rows = [row("学生") for _ in range(105)] + [row("教职工") for _ in range(54)]
+        template = load_workbook(STATISTICS_TEMPLATE)
+        self.addCleanup(template.close)
+        self.assertEqual(template["学生"]["E108"].number_format, "General")
+        self.assertEqual(template["教职工"]["E57"].number_format, "General")
+        out = self.root / "比例格式.xlsx"
+        export_statistics(out, rows)
+        book = load_workbook(out)
+        self.addCleanup(book.close)
+        students, staff = book.worksheets
+        self.assertEqual((students["E108"].value, students["E108"].number_format), (0.63, "0%"))
+        self.assertEqual(students["E107"].number_format, "0%")
+        self.assertEqual((staff["E57"].value, staff["E57"].number_format), (0.63, "0%"))
+        self.assertEqual(staff["E56"].number_format, "0%")
+        self.assertEqual(students.print_area, "'学生'!$A$1:$N$108")
+        self.assertEqual(staff.print_area, "'教职工'!$A$1:$N$57")
+
+    def test_overflow_after_180_rows_uses_pristine_styles_and_fits_print_area(self):
+        day = date(2026, 12, 3)
+        url = "https://fgw.nantong.gov.cn/ntsfgw/zfspjg/content/overflow.html"
+        receipt = Receipt(day, "学校供应商", "学生")
+        first_item = replace(food("小葱", "2", "3.51"), amount=D("7.02"))
+        first = LedgerRow(
+            receipt, first_item, evaluate(first_item, receipt.supplier, "蔬菜", DEFAULT_RULES, D(5)),
+            official_url=url,
+        )
+        bread = replace(food("面包", "1", "8", "袋"), amount=D("8"))
+        pending = LedgerRow(
+            receipt, bread, evaluate(bread, receipt.supplier, "约定价", DEFAULT_RULES), confirmed=False
+        )
+        rows = [first] + [pending for _ in range(180)]
+        template = load_workbook(STATISTICS_TEMPLATE)
+        self.addCleanup(template.close)
+        source = template["学生"]
+        out = self.root / "超出模板.xlsx"
+        report = export_statistics(out, rows)
+        self.assertEqual((report.added, report.pending), (181, 180))
+        book = load_workbook(out)
+        self.addCleanup(book.close)
+        students, staff = book.worksheets
+        self.assertEqual(students.max_row, 184)
+        self.assertEqual((students["A4"].value, students["A184"].value), (1, 181))
+        self.assertEqual(students["F4"].hyperlink.target, url)
+        self.assertIsNone(students["F184"].value)
+        self.assertIsNone(students["F184"].hyperlink)
+        for col in range(1, 15):
+            self.assertEqual(students.cell(184, col)._style, source.cell(4, col)._style)
+            self.assertEqual(
+                students.cell(184, col).number_format, source.cell(4, col).number_format
+            )
+        self.assertEqual(students.row_dimensions[184].height, source.row_dimensions[4].height)
+        self.assertIn("待核原因：", students["D184"].comment.text)
+        self.assertIn("票面金额：8", students["D184"].comment.text)
+        self.assertEqual(students.print_area, "'学生'!$A$1:$N$184")
+        self.assertEqual(staff.print_area, "'教职工'!$A$1:$N$3")
+        for sheet in (students, staff):
+            self.assertEqual(sheet.page_setup.fitToWidth, 1)
+            self.assertEqual(sheet.page_setup.fitToHeight, 0)
+            self.assertIsNone(sheet.page_setup.scale)
+            self.assertTrue(sheet.sheet_properties.pageSetUpPr.fitToPage)
+
+    def test_unassigned_sheet_clones_template_print_view_and_title(self):
+        receipt = Receipt(date(2026, 12, 3), "学校供应商", "")
+        item = replace(food("面包", "1", "8", "袋"), amount=D("8"))
+        row = LedgerRow(
+            receipt, item, evaluate(item, receipt.supplier, "约定价", DEFAULT_RULES), confirmed=False
+        )
+        out = self.root / "待分表.xlsx"
+        export_statistics(out, [row])
+        template = load_workbook(STATISTICS_TEMPLATE)
+        book = load_workbook(out)
+        self.addCleanup(template.close)
+        self.addCleanup(book.close)
+        self.assertEqual(book.sheetnames, ["学生", "教职工", "待分表"])
+        source = template["学生"]
+        pending = book["待分表"]
+        self.assertEqual(pending["A1"].value, "待分表食材价格核查统计表")
+        self.assertEqual(
+            {str(r) for r in pending.merged_cells.ranges},
+            {str(r) for r in source.merged_cells.ranges},
+        )
+        self.assertEqual(
+            {key: dim.width for key, dim in pending.column_dimensions.items()},
+            {key: dim.width for key, dim in source.column_dimensions.items()},
+        )
+        self.assertEqual(
+            {key: dim.height for key, dim in pending.row_dimensions.items()},
+            {key: dim.height for key, dim in source.row_dimensions.items()},
+        )
+        for attr in ("left", "right", "top", "bottom", "header", "footer"):
+            self.assertEqual(
+                getattr(pending.page_margins, attr), getattr(source.page_margins, attr)
+            )
+        self.assertEqual(pending.page_setup.orientation, source.page_setup.orientation)
+        self.assertEqual(pending.page_setup.paperSize, source.page_setup.paperSize)
+        self.assertFalse(pending.sheet_view.tabSelected)
+        self.assertEqual(pending.print_area, "'待分表'!$A$1:$N$4")
+        self.assertEqual(pending.page_setup.fitToWidth, 1)
+        self.assertEqual(pending.page_setup.fitToHeight, 0)
+        self.assertIsNone(pending.page_setup.scale)
+        self.assertTrue(pending.sheet_properties.pageSetUpPr.fitToPage)
+        self.assertIn("核对状态：待核（未人工核对）", pending["D4"].comment.text)
+        self.assertIn("待核原因：", pending["D4"].comment.text)
+        self.assertIn("票面金额：8", pending["D4"].comment.text)
+        self.assertEqual((book["学生"].print_area, book["教职工"].print_area),
+                         ("'学生'!$A$1:$N$3", "'教职工'!$A$1:$N$3"))
+
+    def test_bundled_template_is_never_an_export_destination(self):
+        template = self.root / "statistics-template.xlsx"
+        template.write_bytes(STATISTICS_TEMPLATE.read_bytes())
+        before = hashlib.sha256(template.read_bytes()).hexdigest()
+        original = hashlib.sha256(STATISTICS_TEMPLATE.read_bytes()).hexdigest()
+        with patch.object(ledger, "STATISTICS_TEMPLATE", template):
+            with self.assertRaises(ValueError):
+                export_statistics(template, [self.row], overwrite=True)
+            with self.assertRaises(ValueError):
+                export_workbook(self.source, template, [self.row], overwrite=True)
+            self.assertEqual(hashlib.sha256(template.read_bytes()).hexdigest(), before)
+        self.assertEqual(hashlib.sha256(STATISTICS_TEMPLATE.read_bytes()).hexdigest(), original)
+
+    def test_historical_export_restores_number_formats_for_new_rows(self):
+        source = self.root / "无明细模板.xlsx"
+        empty = load_workbook(self.source)
+        for sheet in empty:
+            for row in sheet.iter_rows(min_row=4):
+                for cell in row:
+                    cell.value = None
+        empty.save(source)
+        empty.close()
+        out = self.root / "历史格式.xlsx"
+        self.assertEqual(export_workbook(source, out, [self.row]).added, 1)
+        book = load_workbook(out)
+        self.addCleanup(book.close)
+        staff = book["教职工"]
+        expected = {
+            "B4": "yyyy.mm.dd", "E4": "0.00%", "K4": "#,##0.00", "M4": "#,##0.00",
+            "F4": "0.00####", "G4": "0.00####", "H4": "0.00####", "L4": "0.00####",
+        }
+        for coordinate, number_format in expected.items():
+            self.assertEqual(staff[coordinate].number_format, number_format, coordinate)
 
     def test_conflict_confirmed_copy_and_rerun(self):
         out = self.root / "审计.xlsx"

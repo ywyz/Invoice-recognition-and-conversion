@@ -97,25 +97,33 @@ class DraftExportTests(unittest.TestCase):
             try:
                 self.assertEqual(book.sheetnames, ["学生", "教职工", "待分表"])
                 students, staff_sheet, unsorted = book.worksheets
-                self.assertEqual(students["O4"].value, "已人工核对")
+                self.assertEqual(students.max_column, 14)
+                self.assertIn("核对状态：已人工核对", students["D4"].comment.text)
+                self.assertIn("票面金额：6.62", students["D4"].comment.text)
                 self.assertEqual(students["N4"].value, "人工备注")
                 self.assertEqual(students["F4"].value, 5)
                 self.assertIsNone(students["F4"].hyperlink)
                 self.assertEqual(students["F4"].comment.text, retail.description())
-                self.assertEqual(students["O5"].value, "自动核价（未人工核对）")
+                self.assertIn("核对状态：自动核价（未人工核对）", students["D5"].comment.text)
+                self.assertIn("票面金额：6.62", students["D5"].comment.text)
+                self.assertNotIn("待核原因：", students["D5"].comment.text)
                 self.assertEqual(students["F5"].hyperlink.target, official)
                 self.assertIn("MAX(0", students["M5"].value)
-                self.assertIsNone(students["P5"].value)
-                self.assertEqual(students["Q5"].value, 6.62)
+                self.assertIsNone(students["N5"].value)
                 for sheet in (staff_sheet, unsorted):
-                    self.assertEqual(sheet["O4"].value, "待核（未人工核对）")
+                    self.assertIn("核对状态：待核（未人工核对）", sheet["D4"].comment.text)
+                    self.assertIn("待核原因：", sheet["D4"].comment.text)
                     self.assertEqual(sheet["I4"].value, "待核")
-                    self.assertTrue(sheet["P4"].value)
                     self.assertIsNone(sheet["M4"].value)
                     self.assertIsNone(sheet["L4"].value)
                     self.assertIsNone(sheet["N4"].value)
                 self.assertIsNone(staff_sheet["H4"].value)
                 self.assertEqual(unsorted["D4"].value, "面包")
-                self.assertEqual(unsorted["Q4"].value, 3)
+                self.assertIn("票面金额：3", unsorted["D4"].comment.text)
+                self.assertFalse(unsorted.sheet_view.tabSelected)
+                self.assertEqual(
+                    (students.print_area, staff_sheet.print_area, unsorted.print_area),
+                    ("'学生'!$A$1:$N$5", "'教职工'!$A$1:$N$4", "'待分表'!$A$1:$N$4"),
+                )
             finally:
                 book.close()

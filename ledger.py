@@ -13,10 +13,10 @@ from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
-from openpyxl import Workbook, load_workbook
+from openpyxl import load_workbook
 from openpyxl.comments import Comment
-from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.properties import PageSetupProperties
 
 from receipt import Receipt, ReceiptItem, number
 
@@ -464,6 +464,7 @@ class ExportReport:
 
 
 _SHEETS = ("学生", "教职工")
+STATISTICS_TEMPLATE = Path(__file__).resolve().parent / "assets" / "statistics-template.xlsx"
 _HEADERS = (
     "序号",
     "日期",
@@ -680,7 +681,8 @@ def _formulas(sheet, n, require_market=False):
     sheet.cell(n, 13).value = f'=IF({complete},ROUND(MAX(0,H{n}-G{n})*J{n},2),"")'
 
 
-def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14):
+def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14,
+           status="", reason="", face_amount=None, preserve_formats=False):
     r, i, e = rec.receipt, rec.item, rec.evaluation
     if not sheet.cell(n, 1).value:
         numbers = (
@@ -695,11 +697,9 @@ def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14):
         )
         sheet.cell(n, 1).value = max(numbers, default=0) + 1
     sheet.cell(n, 2).value = _day(r.date)
-    sheet.cell(n, 2).number_format = "yyyy.mm.dd"
     for col, text in [(3, r.supplier), (4, i.name), (14, rec.note)]:
         _write_text(sheet.cell(n, col), text or None)
     sheet.cell(n, 5).value = e.ratio
-    sheet.cell(n, 5).number_format = "0.00%"
     market_cell = sheet.cell(n, 6)
     market_cell.value = e.market_price
     market_cell.hyperlink = rec.official_url if e.market_price is not None and e.ratio is not None and not e.retail_quote and rec.official_url else None
@@ -723,12 +723,28 @@ def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14):
     if e.rule_key == FACE_VALUE_RULE:
         sheet.cell(n, 7).value = _face_limit_formula(n)
         sheet.cell(n, 11).value = e.total
-    sheet.cell(n, 11).number_format = "#,##0.00"
-    for c in (6, 7, 8, 12):
-        sheet.cell(n, c).number_format = "0.00####"
-    sheet.cell(n, 13).number_format = "#,##0.00"
+    if preserve_formats:
+        # The lower template rows carry a General ratio format; use the header-row
+        # percentage format for the ratios we actually populate.
+        if e.ratio is not None and sheet.cell(n, 5).number_format == "General":
+            sheet.cell(n, 5).number_format = sheet.cell(4, 5).number_format
+    else:
+        sheet.cell(n, 2).number_format = "yyyy.mm.dd"
+        sheet.cell(n, 5).number_format = "0.00%"
+        sheet.cell(n, 11).number_format = "#,##0.00"
+        for c in (6, 7, 8, 12):
+            sheet.cell(n, c).number_format = "0.00####"
+        sheet.cell(n, 13).number_format = "#,##0.00"
     _formulas(sheet, n)
     comment = [f"核价规则：{e.rule_key}", f"计价单位：{e.unit}"]
+    if status:
+        comment.append("核对状态：" + status)
+    if reason:
+        comment.append("待核原因：" + reason)
+    if face_amount is not None:
+        comment.append("票面金额：" + str(face_amount))
+    if rec.official_url and e.market_price is not None and e.ratio is not None and not e.retail_quote:
+        comment.append("市场价来源：" + rec.official_url)
     if r.number:
         comment.append("单据编号：" + r.number)
     if identity:
@@ -739,6 +755,12 @@ def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14):
 
 def _output_path(destination, allow_existing):
     destination = Path(destination).resolve()
+    try:
+        same_as_template = os.path.samefile(destination, STATISTICS_TEMPLATE)
+    except OSError:
+        same_as_template = os.path.normcase(str(destination)) == os.path.normcase(str(STATISTICS_TEMPLATE))
+    if same_as_template:
+        raise ValueError("输出文件不能覆盖内置统计表模板。")
     if destination.exists() and not allow_existing:
         raise FileExistsError("输出文件已存在，请选择新文件名。")
     if destination.suffix.lower() != ".xlsx":
@@ -782,71 +804,100 @@ def _export_reason(rec):
     return "核价依据不完整。" if rec.evaluation.excess is None else ""
 
 
+def _copy_sheet_layout(source, target):
+    """Copy the view settings openpyxl's copy_worksheet leaves behind."""
+    target.views = copy(source.views)
+    target.print_title_rows = source.print_title_rows
+    target.print_title_cols = source.print_title_cols
+    target.freeze_panes = source.freeze_panes
+    target.auto_filter = copy(source.auto_filter)
+
+
+def _pending_sheet(book):
+    source = book[_SHEETS[0]]
+    sheet = book.copy_worksheet(source)
+    sheet.title = "待分表"
+    _copy_sheet_layout(source, sheet)
+    sheet.sheet_view.tabSelected = False
+    sheet["A1"] = "待分表食材价格核查统计表"
+    return sheet
+
+
+def _extend_detail_rows(sheet, last_row):
+    """Extend the blank detail area once, only when the template is too short."""
+    start = sheet.max_row + 1
+    if last_row < start:
+        return
+    styles = [copy(sheet.cell(4, col)._style) for col in range(1, 15)]
+    height = sheet.row_dimensions[4].height
+    hidden = sheet.row_dimensions[4].hidden
+    outline = sheet.row_dimensions[4].outlineLevel
+    for row in range(start, last_row + 1):
+        for col, style in enumerate(styles, 1):
+            sheet.cell(row, col)._style = copy(style)
+        dimension = sheet.row_dimensions[row]
+        dimension.height = height
+        dimension.hidden = hidden
+        dimension.outlineLevel = outline
+
+
+def _print_layout(sheet, last_row):
+    last_row = max(3, last_row)
+    sheet.print_area = f"A1:N{last_row}"
+    sheet.page_setup.scale = None
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0
+    properties = sheet.sheet_properties.pageSetUpPr
+    if properties is None:
+        properties = PageSetupProperties()
+        sheet.sheet_properties.pageSetUpPr = properties
+    properties.fitToPage = True
+
+
 def export_statistics(destination, records, *, overwrite=False):
-    """Export every batch line, preserving unresolved lines and their review state."""
+    """Export every batch line onto the school's bundled blank workbook."""
     destination = _output_path(destination, overwrite)
     records = list(records)
-    book = Workbook()
-    book.active.title = _SHEETS[0]
-    book.create_sheet(_SHEETS[1])
-    if any(rec.receipt.group not in _SHEETS for rec in records):
-        book.create_sheet("待分表")
-    headers = (*_HEADERS, "核对状态", "待核原因", "票面金额")
-    widths = (8, 15, 28, 24, 14, 16, 19, 14, 18, 15, 16, 14, 16, 38, 25, 54, 16)
-    header_fill = PatternFill("solid", fgColor="E1E6EB")
-    header_font = Font(name="微软雅黑", size=10, bold=True, color="233443")
-    next_rows = dict.fromkeys(book.sheetnames, 4)
+    book = load_workbook(STATISTICS_TEMPLATE)
     pending = 0
     try:
+        missing = [title for title in _SHEETS if title not in book]
+        if missing:
+            raise ValueError(f"统计表模板缺少“{'、'.join(missing)}”工作表。")
+        if any(rec.receipt.group not in _SHEETS for rec in records):
+            _pending_sheet(book)
+        counts = dict.fromkeys(book.sheetnames, 0)
+        for rec in records:
+            group = rec.receipt.group if rec.receipt.group in _SHEETS else "待分表"
+            counts[group] += 1
         for sheet in book:
-            sheet.merge_cells("A1:Q1")
-            title = sheet["A1"]
-            title.value = f"{sheet.title}食材价格核查统计表"
-            title.font = Font(name="微软雅黑", size=14, bold=True, color="233443")
-            title.alignment = Alignment(horizontal="center", vertical="center")
-            sheet.row_dimensions[1].height = 30
-            sheet.row_dimensions[2].height = 6
-            sheet.row_dimensions[3].height = 28
-            for col, (label, width) in enumerate(zip(headers, widths), 1):
-                cell = sheet.cell(3, col, label)
-                cell.font = header_font
-                cell.fill = header_fill
-                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-                sheet.column_dimensions[cell.column_letter].width = width
-            sheet.freeze_panes = "E4"
-            sheet.print_title_rows = "1:3"
-            sheet.page_setup.orientation = "landscape"
-            sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
-            sheet.page_setup.fitToWidth = 1
-            sheet.page_setup.fitToHeight = 0
-            sheet.sheet_properties.pageSetUpPr.fitToPage = True
-
+            _extend_detail_rows(sheet, 3 + counts[sheet.title])
+        next_rows = dict.fromkeys(book.sheetnames, 4)
         for rec in records:
             group = rec.receipt.group if rec.receipt.group in _SHEETS else "待分表"
             sheet = book[group]
             n = next_rows[group]
-            sheet.cell(n, 1, n - 3)
-            _write(sheet, n, rec, metadata_column=4)
+            next_rows[group] += 1
+            sheet.cell(n, 1).value = n - 3
             reason = _export_reason(rec)
             if reason:
                 pending += 1
                 status = "已人工核对，待核价" if rec.confirmed else "待核（未人工核对）"
+            else:
+                status = "已人工核对" if rec.confirmed else "自动核价（未人工核对）"
+            _write(
+                sheet, n, rec, metadata_column=4, status=status, reason=reason,
+                face_amount=number(rec.item.amount), preserve_formats=True,
+            )
+            if reason:
                 if rec.evaluation.limit is None:
                     sheet.cell(n, 7).value = None
                 sheet.cell(n, 9).value = "待核"
                 sheet.cell(n, 11).value = rec.evaluation.total
                 sheet.cell(n, 12).value = None
                 sheet.cell(n, 13).value = None
-                _write_text(sheet.cell(n, 16), reason)
-                sheet.cell(n, 16).alignment = Alignment(wrap_text=True, vertical="center")
-            else:
-                status = "已人工核对" if rec.confirmed else "自动核价（未人工核对）"
-            sheet.cell(n, 15, status)
-            sheet.cell(n, 17).value = number(rec.item.amount)
-            sheet.cell(n, 17).number_format = "#,##0.00"
-            next_rows[group] += 1
         for sheet in book:
-            sheet.auto_filter.ref = f"A3:Q{next_rows[sheet.title] - 1}"
+            _print_layout(sheet, 3 + counts[sheet.title])
         _publish_workbook(book, destination, overwrite)
     finally:
         book.close()

@@ -15,6 +15,8 @@ from tkinterdnd2 import COPY, REFUSE_DROP
 
 from PIL import Image, ImageOps, ImageTk
 
+import local_ocr
+
 from audit_grid import AuditGrid, action_bar
 from deepseek_compare import review_suggestion
 from deepseek_receipt import DeepSeekError, recognize_deepseek
@@ -233,16 +235,19 @@ class Review:
         def work():
             receipts = []
             for i, f in enumerate(files, 1):
-                self.app.queue.put(("status", None, f"本机识别 {i}/{len(files)}　{Path(f).name}"))
+                self.app.queue.put(("status", None,
+                    f"本机识别 {i}/{len(files)} · {local_ocr.backend_label()}　{Path(f).name}"))
                 try:
                     receipts.append(recognize(f))
                 except Exception as exc:
                     receipts.append(Receipt(source=f, warnings=[f"识别失败，请对照照片补录。{exc}"]))
-            return receipts
-        def done(receipts):
+            return receipts, local_ocr.backend_label()
+        def done(outcome):
+            receipts, label = outcome
             for r in receipts:
                 self.append(r)
             self.refresh()
+            self.app.status.set(f"本机识别完成 {len(receipts)} 张 · {label}")
         self.app.run("正在启动本机识别…", work, done)
 
     def add_row(self):

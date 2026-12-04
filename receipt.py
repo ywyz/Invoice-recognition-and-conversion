@@ -6,9 +6,10 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from functools import lru_cache
 from pathlib import Path
 from statistics import median
+
+import local_ocr
 
 
 def clean_item_name(name):
@@ -323,13 +324,6 @@ def parse_tokens(tokens: list[Token], source="") -> Receipt:
     return result
 
 
-@lru_cache(maxsize=1)
-def _engine():
-    from rapidocr_onnxruntime import RapidOCR
-
-    return RapidOCR(intra_op_num_threads=3, inter_op_num_threads=1, det_limit_side_len=1700)
-
-
 def _score(receipt):
     return (
         bool(receipt.items),
@@ -351,7 +345,7 @@ def _read_crop(image, token, left, right):
     if x1 <= x0 or y1 <= y0:
         return ""
     crop = cv2.resize(image[y0:y1, x0:x1], None, fx=2, fy=2)
-    result, _ = _engine()(crop, use_det=False, use_cls=False)
+    result, _ = local_ocr.ocr(crop, use_det=False, use_cls=False)
     return result[0][0] if result else ""
 
 
@@ -418,7 +412,7 @@ def recognize(path) -> Receipt:
     for rotation in (0, 180, 90, 270):
         facing = im if not rotation else im.rotate(rotation, expand=True)
         image = np.array(facing)[:, :, ::-1].copy()
-        result, _ = _engine()(image)
+        result, _ = local_ocr.ocr(image)
         tokens = tokens_from_boxes(result or [])
         draft = _refine(image, tokens, parse_tokens(tokens, path))
         if best is None or _score(draft) > _score(best):
