@@ -3,9 +3,12 @@
 AppId={{F058647C-B5C1-4454-82B0-A70E6549911F}
 AppName=食材价格核查
 AppVersion={#AppVersion}
-AppPublisher=Invoice Audit
+AppPublisher={#PUBLISHER}
 AppPublisherURL=https://github.com/ywyz/Invoice-recognition-and-conversion
+VersionInfoCompany={#PUBLISHER}
+VersionInfoCopyright={#COPYRIGHT}
 VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\InvoiceAudit
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

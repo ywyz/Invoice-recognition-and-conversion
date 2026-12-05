@@ -43,11 +43,40 @@ function Sign-ReleaseFile([string]$Path) {
     Assert-Signed $Path
 }
 
+function Assert-ReleaseMetadata([string]$Path, [string]$Publisher, [string]$Copyright,
+    [string]$FileVersion, [string]$ProductVersion) {
+    $info = (Get-Item -LiteralPath $Path).VersionInfo
+    if (([string]$info.CompanyName).TrimEnd() -cne $Publisher) {
+        throw "CompanyName in $Path does not match PUBLISHER."
+    }
+    if (([string]$info.LegalCopyright).TrimEnd() -cne $Copyright) {
+        throw "LegalCopyright in $Path does not match COPYRIGHT."
+    }
+    if (([string]$info.FileVersion).TrimEnd() -ne $FileVersion -or
+        ([string]$info.ProductVersion).TrimEnd() -ne $ProductVersion) {
+        throw "Version resource in $Path does not match version.py."
+    }
+}
+
 Push-Location $root
 try {
-    $version = (& $Python -c 'from version import VERSION; print(VERSION)')
-    if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {
+    $metadataJson = (& $Python -c 'import json; from version import COPYRIGHT, PUBLISHER, VERSION; print(json.dumps(dict(version=VERSION, publisher=PUBLISHER, copyright=COPYRIGHT, publisher_literal=ascii(PUBLISHER), copyright_literal=ascii(COPYRIGHT)), ensure_ascii=True))')
+    if ($LASTEXITCODE -ne 0) {
+        throw 'version.py metadata could not be read.'
+    }
+    try {
+        $metadata = $metadataJson | ConvertFrom-Json
+    } catch {
+        throw 'version.py metadata is not valid JSON.'
+    }
+    $version = $metadata.version
+    if ($version -notmatch '^\d+\.\d+\.\d+$') {
         throw 'version.py must contain a stable three-part VERSION.'
+    }
+    foreach ($name in @('publisher', 'copyright', 'publisher_literal', 'copyright_literal')) {
+        if ($metadata.$name -isnot [string] -or -not $metadata.$name) {
+            throw "version.py must define a non-empty $name string."
+        }
     }
     if ($Stage -ne 'Package') {
         New-Item -ItemType Directory -Force $build | Out-Null
@@ -59,8 +88,10 @@ VSVersionInfo(
   ffi=FixedFileInfo(filevers=($versionTuple), prodvers=($versionTuple),
     mask=0x3f, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
   kids=[StringFileInfo([StringTable('040904b0', [
+    StringStruct('CompanyName', $($metadata.publisher_literal)),
     StringStruct('FileDescription', 'Invoice Audit'),
     StringStruct('FileVersion', '$version'),
+    StringStruct('LegalCopyright', $($metadata.copyright_literal)),
     StringStruct('OriginalFilename', 'InvoiceAudit.exe'),
     StringStruct('ProductName', 'Invoice Audit'),
     StringStruct('ProductVersion', '$version')])]),
@@ -92,9 +123,7 @@ VSVersionInfo(
             throw "Missing OCR model: $model"
         }
     }
-    if ((Get-Item -LiteralPath $appExe).VersionInfo.ProductVersion -ne $version) {
-        throw 'Application bundle version differs from version.py.'
-    }
+    Assert-ReleaseMetadata $appExe $metadata.publisher $metadata.copyright $version $version
     if ($Stage -eq 'Bundle') { return }
 
     $Thumbprint = ($Thumbprint -replace '\s', '').ToUpperInvariant()
@@ -125,10 +154,13 @@ VSVersionInfo(
     New-Item -ItemType Directory -Force $compilerOut | Out-Null
     $compilerSigner = '/Srelease=$q{0}$q sign /sha1 {1} /fd SHA256 /tr $q{2}$q /td SHA256 $f' -f
         $SignTool, $Thumbprint, $TimestampServer
-    Invoke-Checked $Iscc @('/Q', $compilerSigner, "/DAppVersion=$version", "/DBundleDirectory=$appDir",
-        "/DOutputDirectory=$compilerOut", (Join-Path $PSScriptRoot 'installer.iss'))
+    Invoke-Checked $Iscc @('/Q', $compilerSigner, "/DAppVersion=$version",
+        "/DPUBLISHER=$($metadata.publisher)", "/DCOPYRIGHT=$($metadata.copyright)",
+        "/DBundleDirectory=$appDir", "/DOutputDirectory=$compilerOut",
+        (Join-Path $PSScriptRoot 'installer.iss'))
     $installer = Join-Path $compilerOut 'InvoiceSetup.exe'
     Assert-Signed $installer
+    Assert-ReleaseMetadata $installer $metadata.publisher $metadata.copyright "$version.0" $version
     New-Item -ItemType Directory -Force $delivery | Out-Null
     $final = Join-Path $delivery 'InvoiceSetup.exe'
     $pending = Join-Path $delivery ("InvoiceSetup-{0}.tmp" -f [guid]::NewGuid())

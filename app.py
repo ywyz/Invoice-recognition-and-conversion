@@ -19,7 +19,8 @@ from prices import CATALOG_URL, PriceStore
 from price_cache_ui import PriceCacheWindow
 from review import Review
 from updater import apply_update, check_update, download_update
-from version import REPOSITORY, VERSION
+from version import (COPYRIGHT_NOTICE, DISCLAIMER, PUBLISHER, REPOSITORY,
+                     UPDATE_GUIDE, VERSION)
 
 
 def read_settings(path):
@@ -99,6 +100,43 @@ class App:
         apply_theme(self.root, self.night.get())
         self.settings["night_mode"] = self.night.get()
         self.save_settings()
+
+    def open_releases(self, tag=None, parent=None):
+        url = f"https://github.com/{REPOSITORY}/releases"
+        if tag:
+            url += f"/tag/{tag}"
+        try:
+            if webbrowser.open(url):
+                return
+        except Exception:
+            pass
+        simpledialog.askstring("打开官方页面", "无法启动浏览器，请复制以下官方地址：",
+                               initialvalue=url, parent=parent or self.root)
+
+    def show_about(self):
+        win = tk.Toplevel(self.root)
+        win.title("关于食材价格核查")
+        win.transient(self.root)
+        win.geometry("720x540")
+        win.minsize(420, 300)
+        win.rowconfigure(0, weight=1)
+        win.columnconfigure(0, weight=1)
+        body = tk.Text(win, wrap="word", padx=12, pady=10)
+        scroll = ttk.Scrollbar(win, orient="vertical", command=body.yview)
+        body.configure(yscrollcommand=scroll.set)
+        body.grid(row=0, column=0, sticky="nsew", padx=(12, 0), pady=(12, 0))
+        scroll.grid(row=0, column=1, sticky="ns", padx=(0, 12), pady=(12, 0))
+        parts = [f"食材价格核查  {VERSION}", f"发布者：{PUBLISHER}",
+                 f"版权说明\n{COPYRIGHT_NOTICE}", f"免责条款\n{DISCLAIMER}",
+                 f"更新方式\n{UPDATE_GUIDE}",
+                 f"官方发布页\nhttps://github.com/{REPOSITORY}/releases"]
+        body.insert("1.0", "\n\n".join(parts))
+        body.configure(state="disabled")
+        ttk.Button(win, text="关闭", command=win.destroy).grid(
+            row=1, column=0, columnspan=2, pady=12)
+        win.bind("<Escape>", lambda _: win.destroy())
+        win.grab_set()
+        body.focus_set()
 
     def run(self, title, work, done, on_error=None):
         if self.busy:
@@ -330,6 +368,10 @@ class App:
         ttk.Checkbutton(line, text="启动时检查更新", variable=self.auto, command=self.toggle_update).pack(side="left")
         ttk.Button(line, text="检查更新", command=self.manual_check).pack(side="left", padx=10)
         ttk.Label(line, text=f"当前版本 {VERSION}").pack(side="left")
+        ttk.Button(line, text="查看更新说明",
+                   command=self.open_releases).pack(side="left", padx=(10, 0))
+        ttk.Button(line, text="关于食材价格核查",
+                   command=self.show_about).pack(side="left", padx=(6, 0))
 
     def save_drop_mode(self):
         self.settings["drop_mode"] = self.drop_mode.get()
@@ -422,7 +464,37 @@ class App:
         if self.busy or self.root.grab_current() is not None:
             self.root.after(3000, lambda: self.offer_update(release))
             return
-        if not messagebox.askyesno("发现新版本", f"下载 {release.version} 更新？安装包将通过 GitHub 加速器下载并验证签名。"):
+        win = tk.Toplevel(self.root)
+        win.title("发现新版本")
+        win.transient(self.root)
+        win.geometry("620x320")
+        ttk.Label(win, text=f"发现新版本 {release.version}",
+                  font=("{Microsoft YaHei UI}", 14, "bold")).pack(
+                      anchor="w", padx=16, pady=(16, 8))
+        ttk.Label(win, justify="left", wraplength=580, text=(
+            f"当前版本：{VERSION}\n最新版本：{release.version}\n"
+            f"安装包：{release.name}（{release.size / (1024 * 1024):.1f} MB）\n\n"
+            "可先查看本版更新说明，再决定是否下载。下载完成后会校验 SHA-256 和 "
+            "Windows 代码签名，验证通过后才会启动安装程序。")).pack(anchor="w", padx=16)
+        accept = tk.BooleanVar(self.root, value=False)
+
+        def choose(download):
+            accept.set(download)
+            win.destroy()
+
+        actions = ttk.Frame(win)
+        actions.pack(side="bottom", fill="x", padx=16, pady=16)
+        ttk.Button(actions, text="查看本版更新说明",
+                   command=lambda: self.open_releases(release.tag, win)).pack(side="left")
+        ttk.Button(actions, text="下载更新",
+                   command=lambda: choose(True)).pack(side="right")
+        ttk.Button(actions, text="取消",
+                   command=lambda: choose(False)).pack(side="right", padx=(0, 8))
+        win.bind("<Escape>", lambda _: choose(False))
+        win.protocol("WM_DELETE_WINDOW", lambda: choose(False))
+        win.grab_set()
+        win.wait_window()
+        if not accept.get():
             return
         last = [-1]
         def progress(n, total):
