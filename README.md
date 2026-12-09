@@ -61,11 +61,15 @@ Copyright © 2026 ywyz。保留所有权利。
 
 软件生成的核价结果仅供复核参考。因使用者录入错误、采用不适用的价格或规则而产生的结算差异，应按原始凭证及合同约定重新核算。各方依法承担相应责任。
 
-在“规则与更新”中打开“关于食材价格核查”，可查看当前版本、发布者、版权说明和免责条款。右键单击主程序 `InvoiceAudit.exe` 或安装包 `InvoiceSetup.exe`，在“属性 → 详细信息”中可核对版权。两者的公司名称均为 `ywyz`。v1.5.1 沿用 v1.5.0 的代码签名证书，“数字签名”页显示证书持有人“岳炜”。
+在“规则与更新”中打开“关于食材价格核查”，可查看当前版本、发布者、版权说明和免责条款。右键单击主程序 `InvoiceAudit.exe` 或安装包 `InvoiceSetup.exe`，在“属性 → 详细信息”中可核对版权。两者的公司名称均为 `ywyz`。v1.5.2 沿用 v1.5.1 的代码签名证书，“数字签名”页显示证书持有人“岳炜”。
 
 ## 更新与构建
 
 在“规则与更新”中点击“查看更新说明”，可按版本浏览发布记录。点击“检查更新”可手动检查 GitHub 稳定版，也可勾选“启动时检查更新”。发现新版时，点击“查看本版更新说明”可先了解改动，再选择“下载更新”或“取消”。[查看各版更新说明](https://github.com/ywyz/Invoice-recognition-and-conversion/releases)
+
+从 v1.5.2 起，手动检查和启动时检查都会先连接 GitHub。连接失败、超时或遇到限流时，程序自动通过 `github.ywyz.tech` 再查一次。若两条线路均无法连接，点击“检查更新”可查看各自的失败原因。
+
+如果 v1.5.1 或更早版本因无法连接 GitHub 而查不到新版，请先手动下载并运行 v1.5.2 安装包。升级后即可使用自动回退。[官方下载](https://github.com/ywyz/Invoice-recognition-and-conversion/releases/download/v1.5.2/InvoiceSetup.exe) · [加速下载](https://github.ywyz.tech/https://github.com/ywyz/Invoice-recognition-and-conversion/releases/download/v1.5.2/InvoiceSetup.exe)
 
 新版安装包通过 [GitHub 加速器](https://github.ywyz.tech) 最多四路并行下载。安装前请先导出需要保留的票据结果。程序核对 GitHub 给出的文件大小、SHA-256、安装包产品版本和当前程序的 Windows 发布证书，用户确认后启动安装。
 
