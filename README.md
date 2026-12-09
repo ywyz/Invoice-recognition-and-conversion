@@ -25,17 +25,37 @@ Windows 桌面工具，从送货单、销售单、出库单照片提取商品明
 - **对照已有明细。** 在明细列表中按 Ctrl 或 Shift 选中多行，点击“DeepSeek 复核所选照片”。选中同一张票的多行只发一次。软件并列显示票面字段的当前值和 AI 建议，您可以选择要采用的差异、新增遗漏的商品，或保留原有记录。已修改的行需重新核对。
 - **处理失败。** 可根据提示单独重试失败的照片。遇到无效密钥、余额不足等账户错误时，软件停止后续请求，已成功识别的照片仍可继续核对。
 
-## 从无影云电脑导入官方价格表
+## 自动同步官方价格表
+
+在“发改委价格表”选择送货日期，点击“获取官方价格”。在票据明细中点击“获取当前行市价”或“获取本批公示”也会自动同步。Windows 电脑只需能访问 `https://aliyun.ywyz.tech`，无需安装 Edge 或 Chrome，也无需导入缓存包。
+
+服务器每天按北京时间 08:15、12:15、16:15 和 20:15 从南通市发改委官网读取栏目和原文。客户端核对公示日期、官方原文地址和 SHA-256，再读取“商品、规格/等级、计量单位、平均价”。点击价格表的原文链接可以回到官网核对。[发改委官方栏目](https://fgw.nantong.gov.cn/ntsfgw/zfspjg/zfspjg.html) · [同步记录示例](https://aliyun.ywyz.tech/invoice-prices/v1/days/2026-12-09.json)
+
+取价使用送货日前一天的公示。比如 2026-12-07 送货，目标日期为 12-06，官网在 12-04 和 12-07 的公示之间没有新一期，因此采用 12-04 的均价。若服务尚未收录所需日期，程序会尝试直连发改委官网。仍无法核实的日期保留待核。
+
+已同步的公示会保存在本机，断网时也可使用。距上次成功同步已满 24 小时，再次取价时会向服务器复核，以接收迟发或修订的公示。
+
+### 服务器维护
+
+采集程序 `price_collector.py` 和 `prices.py` 部署在 `/opt/invoice-prices/`，使用 Python 3 和 Beautiful Soup 4。systemd 定时器以专用账户运行采集服务，Caddy 通过 `/invoice-prices/v1/` 提供 `/var/lib/invoice-prices/v1/` 下的日期记录和按 SHA-256 保存的原文。服务只从公开官网取价。已归档的数据会保留，早于归档范围的日期取决于官网当时可读取的目录。[定时器](deploy/invoice-prices.timer) · [采集服务](deploy/invoice-prices.service) · [HTTPS 路由](deploy/invoice-prices.caddy)
+
+```sh
+systemctl list-timers invoice-prices.timer
+journalctl -u invoice-prices.service -n 30 --no-pager
+sudo systemctl start invoice-prices.service
+```
+
+## 离线备份和导入
 
 ### 一次缓存多个送货日
 
-1. 在能访问南通市发改委网站的电脑上，打开“发改委价格表”中的“离线公示缓存”，填写送货起日和止日，点击“按日期预取”。程序逐日显示采用的公示日期和结果，已缓存的日期可直接离线核价。部分日期失败时，可单独重试失败日期。
+1. 在能访问同步服务的电脑上，打开“发改委价格表”中的“离线公示缓存”，填写送货起日和止日，点击“按日期预取”。程序逐日显示采用的公示日期和结果，已缓存的日期可直接离线核价。部分日期失败时，可单独重试失败日期。
 2. 点“导出缓存包”保存 ZIP。包中含本机已缓存的全部官方原始网页、原文网址和已核实的日期对应关系。将 ZIP 传到测试电脑，在同一窗口点击“导入缓存包”。导入时会校验内容；同日官方数据冲突会提示核查。
 3. 在测试电脑选择送货日即可核价。例如 2026-12-03 的送货优先采用 2026-12-02 的公示。若其他行有公示而某一行没有，先核对该行的完整年份。点“手工选择其他公示品种”可按原图纠正送货日期，再选择品种。改动在“确认这一行”后保存。
 
 ### 导入单期网页
 
-本机直连受限时，程序会尝试本机已安装的 Edge 或 Chrome。仍提示 HTTP 403 时，也可使用已能访问官网的无影云电脑手动保存单期网页。
+需要补录一份未收录的历史公示时，可以导入已保存的官方网页。
 
 1. 在云电脑打开[南通市发改委主副食品价格栏目](https://fgw.nantong.gov.cn/ntsfgw/zfspjg/zfspjg.html)，进入所需日期的《南通市区部分市场主副食品价格》文章，确认页面上能看到均价表。
 2. 在文章页按 **Ctrl+S**，将保存类型选为“网页，仅 HTML”或“网页，全部”。用无影的文件传输功能将 `.html` 文件取回本机。保留文章的网址，部分浏览器另存的文件中没有原文地址。
@@ -61,7 +81,7 @@ Copyright © 2026 ywyz。保留所有权利。
 
 软件生成的核价结果仅供复核参考。因使用者录入错误、采用不适用的价格或规则而产生的结算差异，应按原始凭证及合同约定重新核算。各方依法承担相应责任。
 
-在“规则与更新”中打开“关于食材价格核查”，可查看当前版本、发布者、版权说明和免责条款。右键单击主程序 `InvoiceAudit.exe` 或安装包 `InvoiceSetup.exe`，在“属性 → 详细信息”中可核对版权。两者的公司名称均为 `ywyz`。v1.5.2 沿用 v1.5.1 的代码签名证书，“数字签名”页显示证书持有人“岳炜”。
+在“规则与更新”中打开“关于食材价格核查”，可查看当前版本、发布者、版权说明和免责条款。右键单击主程序 `InvoiceAudit.exe` 或安装包 `InvoiceSetup.exe`，在“属性 → 详细信息”中可核对版权。两者的公司名称均为 `ywyz`。v1.6.0 沿用 v1.5.2 的代码签名证书，“数字签名”页显示证书持有人“岳炜”。
 
 ## 更新与构建
 
@@ -69,7 +89,7 @@ Copyright © 2026 ywyz。保留所有权利。
 
 从 v1.5.2 起，手动检查和启动时检查都会先连接 GitHub。连接失败、超时或遇到限流时，程序自动通过 `github.ywyz.tech` 再查一次。若两条线路均无法连接，点击“检查更新”可查看各自的失败原因。
 
-如果 v1.5.1 或更早版本因无法连接 GitHub 而查不到新版，请先手动下载并运行 v1.5.2 安装包。升级后即可使用自动回退。[官方下载](https://github.com/ywyz/Invoice-recognition-and-conversion/releases/download/v1.5.2/InvoiceSetup.exe) · [加速下载](https://github.ywyz.tech/https://github.com/ywyz/Invoice-recognition-and-conversion/releases/download/v1.5.2/InvoiceSetup.exe)
+如果 v1.5.1 或更早版本因无法连接 GitHub 而查不到新版，请先手动下载并运行 v1.6.0 安装包。升级后即可使用自动回退。[官方下载](https://github.com/ywyz/Invoice-recognition-and-conversion/releases/download/v1.6.0/InvoiceSetup.exe) · [加速下载](https://github.ywyz.tech/https://github.com/ywyz/Invoice-recognition-and-conversion/releases/download/v1.6.0/InvoiceSetup.exe)
 
 新版安装包通过 [GitHub 加速器](https://github.ywyz.tech) 最多四路并行下载。安装前请先导出需要保留的票据结果。程序核对 GitHub 给出的文件大小、SHA-256、安装包产品版本和当前程序的 Windows 发布证书，用户确认后启动安装。
 
