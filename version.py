@@ -1,4 +1,4 @@
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 REPOSITORY = "ywyz/Invoice-recognition-and-conversion"
 PUBLISHER = "ywyz"
 

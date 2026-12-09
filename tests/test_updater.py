@@ -1,10 +1,13 @@
 import hashlib
 import io
+import json
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 import updater
 
@@ -15,6 +18,10 @@ URL = f"https://github.com/{REPO}/releases/download/{TAG}/{updater.ASSET_NAME}"
 PAYLOAD = bytes(range(256)) * 4096
 DIGEST = hashlib.sha256(PAYLOAD).hexdigest()
 RELEASE = updater.Release(TAG[1:], TAG, URL, len(PAYLOAD), DIGEST)
+API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
+API_LIST = f"https://api.github.com/repos/{REPO}/releases?per_page=1"
+FALLBACK_LATEST = updater.ACCELERATOR + API_LATEST
+FALLBACK_LIST = updater.ACCELERATOR + API_LIST
 
 
 def metadata(**changes):
@@ -24,13 +31,55 @@ def metadata(**changes):
     return {"tag_name": TAG, "draft": False, "prerelease": False, "assets": [asset]}
 
 
+def json_response(data, url=None):
+    def respond(request_url):
+        return Response(200, json.dumps(data).encode(), url=url or request_url)
+    return respond
+
+
+def transport_failure(error):
+    def fail(_url):
+        raise error
+    return fail
+
+
+def http_failure(code):
+    def fail(url):
+        raise HTTPError(url, code, f"HTTP {code}", {}, io.BytesIO(b"{}"))
+    return fail
+
+
+not_found = http_failure(404)
+
+
+@contextmanager
+def routed_urlopen(routes, default=None):
+    calls = []
+
+    def open_url(request, timeout=None):
+        url = getattr(request, "full_url", request)
+        calls.append(url)
+        handler = routes.get(url, default)
+        if handler is None:
+            raise AssertionError(f"unexpected update URL: {url}")
+        return handler(url)
+
+    with patch.object(updater, "urlopen", side_effect=open_url), \
+            patch.object(updater.time, "sleep"):
+        yield calls
+
+
 class Response(io.BytesIO):
-    def __init__(self, status, data, content_range=None):
+    def __init__(self, status, data, content_range=None, url=None):
         super().__init__(data)
         self.status = status
         self.headers = {"Content-Length": str(len(data))}
         if content_range:
             self.headers["Content-Range"] = content_range
+        self.url = url
+
+    def geturl(self):
+        return self.url
 
 
 class UpdateTests(unittest.TestCase):
@@ -50,6 +99,109 @@ class UpdateTests(unittest.TestCase):
                                                           return_value=metadata(**change)):
                 with self.assertRaises(updater.UpdateError):
                     updater.check_update(REPO, "1.0.0")
+
+    def test_check_update_uses_only_github_api_when_direct_route_succeeds(self):
+        with routed_urlopen({API_LATEST: json_response(metadata())}) as calls:
+            self.assertEqual(updater.check_update(REPO, "1.9.9"), RELEASE)
+        self.assertEqual(calls, [API_LATEST])
+
+    def test_check_update_recovers_from_direct_transport_failure_via_accelerator(self):
+        for error in [URLError("offline"), TimeoutError("timed out")]:
+            with self.subTest(error=type(error).__name__):
+                with routed_urlopen({
+                    API_LATEST: transport_failure(error),
+                    FALLBACK_LATEST: json_response(metadata()),
+                }) as calls:
+                    self.assertEqual(updater.check_update(REPO, "1.9.9"), RELEASE)
+                self.assertEqual(calls, [API_LATEST, FALLBACK_LATEST])
+
+    def test_check_update_reports_error_when_both_routes_are_unavailable(self):
+        for error in [URLError("offline"), TimeoutError("timed out")]:
+            with self.subTest(error=type(error).__name__):
+                with routed_urlopen({}, default=transport_failure(error)) as calls:
+                    with self.assertRaises(updater.UpdateError):
+                        updater.check_update(REPO, "1.9.9")
+                self.assertEqual(calls, [API_LATEST, FALLBACK_LATEST])
+
+    def test_missing_accelerated_latest_falls_back_to_empty_release_list(self):
+        with routed_urlopen({
+            API_LATEST: transport_failure(URLError("offline")),
+            FALLBACK_LATEST: not_found,
+            FALLBACK_LIST: json_response([]),
+        }) as calls:
+            self.assertIsNone(updater.check_update(REPO, "1.9.9"))
+        self.assertEqual(calls, [API_LATEST, FALLBACK_LATEST, FALLBACK_LIST])
+
+    def test_check_update_reports_both_http_statuses_when_both_routes_fail(self):
+        with routed_urlopen({
+            API_LATEST: http_failure(403),
+            FALLBACK_LATEST: http_failure(429),
+        }) as calls:
+            with self.assertRaises(updater.UpdateError) as raised:
+                updater.check_update(REPO, "1.9.9")
+        self.assertIn("403", str(raised.exception))
+        self.assertIn("429", str(raised.exception))
+        self.assertEqual(calls, [API_LATEST, FALLBACK_LATEST])
+
+    def test_missing_latest_with_accessible_release_list_returns_no_release(self):
+        routes = {
+            API_LATEST: not_found,
+            API_LIST: json_response([]),
+            FALLBACK_LATEST: not_found,
+            FALLBACK_LIST: json_response([]),
+        }
+        with routed_urlopen(routes) as calls:
+            self.assertIsNone(updater.check_update(REPO, "1.9.9"))
+        self.assertIn(API_LATEST, calls)
+        self.assertTrue(any(url.endswith("?per_page=1") for url in calls))
+
+    def test_missing_repository_reports_error(self):
+        routes = {
+            API_LATEST: not_found,
+            API_LIST: not_found,
+            FALLBACK_LATEST: not_found,
+            FALLBACK_LIST: not_found,
+        }
+        with routed_urlopen(routes) as calls:
+            with self.assertRaises(updater.UpdateError):
+                updater.check_update(REPO, "1.9.9")
+        self.assertIn(API_LATEST, calls)
+        self.assertTrue(any(url.endswith("?per_page=1") for url in calls))
+
+    def test_untrusted_final_response_origins_are_rejected_directly_and_via_accelerator(self):
+        origins = {
+            "untrusted host": f"https://example.com/repos/{REPO}/releases/latest",
+            "non-HTTPS": f"http://api.github.com/repos/{REPO}/releases/latest",
+        }
+        for label, final_url in origins.items():
+            for fallback in (False, True):
+                with self.subTest(origin=label, fallback=fallback):
+                    routes = {API_LATEST: json_response(metadata(), final_url)}
+                    if fallback:
+                        routes[API_LATEST] = transport_failure(URLError("offline"))
+                        routes[FALLBACK_LATEST] = json_response(metadata(), final_url)
+                    with routed_urlopen(routes) as calls:
+                        with self.assertRaises(updater.UpdateError):
+                            updater.check_update(REPO, "1.9.9")
+                    if fallback:
+                        self.assertIn(FALLBACK_LATEST, calls)
+
+    def test_invalid_installer_metadata_is_rejected_directly_and_via_accelerator(self):
+        changes = [{"digest": None}, {"browser_download_url": "https://example.com/file.exe"},
+                   {"size": 0}, {"name": "random.exe"}]
+        for change in changes:
+            for fallback in (False, True):
+                with self.subTest(change=change, fallback=fallback):
+                    data = metadata(**change)
+                    routes = {API_LATEST: json_response(data)}
+                    if fallback:
+                        routes[API_LATEST] = transport_failure(URLError("offline"))
+                        routes[FALLBACK_LATEST] = json_response(data)
+                    with routed_urlopen(routes) as calls:
+                        with self.assertRaises(updater.UpdateError):
+                            updater.check_update(REPO, "1.9.9")
+                    if fallback:
+                        self.assertIn(FALLBACK_LATEST, calls)
 
     def test_requested_ranges_cover_verified_payload_once_in_parallel(self):
         calls = []

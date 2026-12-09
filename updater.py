@@ -23,11 +23,13 @@ from urllib.request import Request, urlopen
 
 
 ACCELERATOR = "https://github.ywyz.tech/"
+OFFICIAL_API = "https://api.github.com"
 ASSET_NAME = "InvoiceSetup.exe"
 WORKERS = 4
 MIN_SEGMENT = 256 * 1024
 BUFFER_SIZE = 128 * 1024
 TIMEOUT = 25
+API_TIMEOUT = 10
 Progress = Callable[[int, int], None]
 
 
@@ -52,17 +54,30 @@ def _version(value: str) -> tuple[int, int, int]:
     return tuple(map(int, match.groups()))
 
 
-def _request(url: str, headers: dict[str, str]):
+def _origin(url: str) -> tuple[str, str]:
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise UpdateError("更新服务必须使用 HTTPS 地址。")
+    return parsed.scheme, parsed.netloc.lower()
+
+
+def _require_source(url: str, origin: tuple[str, str]):
+    if _origin(url) != origin:
+        raise UpdateError("版本信息未从预期来源返回。")
+
+
+def _request(url: str, headers: dict[str, str], *, timeout: int = TIMEOUT,
+             attempts: int = 2):
     headers = {"User-Agent": "InvoiceAudit-Updater/1", "Accept-Encoding": "identity", **headers}
-    for attempt in range(2):
+    for attempt in range(1, attempts + 1):
         try:
-            response = urlopen(Request(url, headers=headers), timeout=TIMEOUT)
+            response = urlopen(Request(url, headers=headers), timeout=timeout)
         except HTTPError as error:
-            if attempt or error.code not in {408, 502, 503, 504}:
+            if attempt == attempts or error.code not in {408, 502, 503, 504}:
                 raise
             error.close()
         except (TimeoutError, URLError):
-            if attempt:
+            if attempt == attempts:
                 raise
         else:
             if urlparse(response.geturl()).scheme != "https":
@@ -70,45 +85,103 @@ def _request(url: str, headers: dict[str, str]):
                 raise UpdateError("更新服务的响应使用了非 HTTPS 地址。")
             return response
         time.sleep(0.5)
+    raise UpdateError("更新服务暂时不可用。")
 
 
-def _github_json(url: str):
-    with _request(url, {"Accept": "application/vnd.github+json"}) as response:
-        if urlparse(response.geturl()).netloc.lower() != "api.github.com":
-            raise UpdateError("版本信息未从 GitHub API 返回。")
+def _github_json(url: str, origin: tuple[str, str], *, timeout: int = TIMEOUT,
+                 attempts: int = 2):
+    with _request(url, {"Accept": "application/vnd.github+json"},
+                  timeout=timeout, attempts=attempts) as response:
+        _require_source(response.geturl(), origin)
         return json.load(response)
 
 
+def _retryable_http(error: HTTPError) -> bool:
+    return error.code in {403, 408, 425, 429} or 500 <= error.code < 600
+
+
+def _failure_reason(error: BaseException) -> str:
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    if isinstance(error, TimeoutError):
+        return "连接或读取超时"
+    if isinstance(error, URLError):
+        reason = error.reason
+        return "连接超时" if isinstance(reason, TimeoutError) else f"连接失败：{reason}"
+    if isinstance(error, (ConnectionError, HTTPException, EOFError)):
+        return "连接中断"
+    return error.__class__.__name__
+
+
+def _api_routes(repo: str):
+    official = f"{OFFICIAL_API}/repos/{repo}/releases"
+    return (("直连", official, _origin(OFFICIAL_API)),
+            ("加速器", ACCELERATOR + official, _origin(ACCELERATOR)))
+
+
+def _check_route(base: str, origin: tuple[str, str], repo: str,
+                 current: tuple[int, int, int]) -> Release | None:
+    def fetch(suffix: str):
+        return _github_json(base + suffix, origin, timeout=API_TIMEOUT, attempts=1)
+
+    try:
+        data = fetch("/latest")
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        _require_source(error.geturl(), origin)
+        error.close()
+        try:
+            listing = fetch("?per_page=1")
+        except HTTPError as probe:
+            if probe.code != 404:
+                raise
+            _require_source(probe.geturl(), origin)
+            probe.close()
+            raise UpdateError(f"GitHub 仓库不存在或无法公开访问：{repo}") from None
+        if not isinstance(listing, list) or not all(isinstance(item, dict) for item in listing):
+            raise UpdateError("GitHub 发行版列表格式无效。")
+        return None
+    tag = data["tag_name"]
+    if data["draft"] or data["prerelease"] or _version(tag) <= current:
+        return None
+    asset = next((a for a in data["assets"]
+                  if a["name"] == ASSET_NAME and a["state"] == "uploaded"), None)
+    if asset is None:
+        raise UpdateError(f"{tag} 缺少已发布的 {ASSET_NAME} 安装包。")
+    digest = re.fullmatch(r"sha256:([\da-f]{64})", asset.get("digest") or "", re.ASCII)
+    size = asset["size"]
+    url = asset["browser_download_url"]
+    expected_url = f"https://github.com/{repo}/releases/download/{tag}/{ASSET_NAME}"
+    if url != expected_url or type(size) is not int or size < 1 or not digest:
+        raise UpdateError("GitHub 安装包地址、大小或 SHA-256 校验信息无效。")
+    return Release(tag.removeprefix("v"), tag, url, size, digest[1])
+
+
 def check_update(repo: str, current_version: str) -> Release | None:
-    """Return the newest stable release if its official installer is newer."""
+    """Return the newest stable release if its official installer is newer.
+
+    Each route is tried once, direct first. Only access failures fall back to
+    the accelerator; invalid metadata is reported without retrying.
+    """
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII):
         raise UpdateError("GitHub 仓库名称无效。")
     current = _version(current_version)
-    base = f"https://api.github.com/repos/{repo}/releases"
+    failures = []
     try:
-        try:
-            data = _github_json(base + "/latest")
-        except HTTPError as error:
-            if error.code != 404:
-                raise
-            # Distinguish a public repo with no stable release from a missing
-            # or inaccessible repository, which also returns 404 from /latest.
-            _github_json(base + "?per_page=1")
-            return None
-        tag = data["tag_name"]
-        if data["draft"] or data["prerelease"] or _version(tag) <= current:
-            return None
-        asset = next((a for a in data["assets"]
-                      if a["name"] == ASSET_NAME and a["state"] == "uploaded"), None)
-        if asset is None:
-            raise UpdateError(f"{tag} 缺少已发布的 {ASSET_NAME} 安装包。")
-        digest = re.fullmatch(r"sha256:([\da-f]{64})", asset.get("digest") or "", re.ASCII)
-        size = asset["size"]
-        url = asset["browser_download_url"]
-        expected_url = f"https://github.com/{repo}/releases/download/{tag}/{ASSET_NAME}"
-        if url != expected_url or type(size) is not int or size < 1 or not digest:
-            raise UpdateError("GitHub 安装包地址、大小或 SHA-256 校验信息无效。")
-        return Release(tag.removeprefix("v"), tag, url, size, digest[1])
+        for label, base, origin in _api_routes(repo):
+            try:
+                return _check_route(base, origin, repo, current)
+            except HTTPError as error:
+                _require_source(error.geturl(), origin)
+                if not _retryable_http(error):
+                    raise
+                failures.append((label, _failure_reason(error)))
+                error.close()
+            except (OSError, HTTPException, EOFError) as error:
+                failures.append((label, _failure_reason(error)))
+        details = "；".join(f"{label}：{reason}" for label, reason in failures)
+        raise UpdateError(f"无法获取 GitHub 版本信息（{details}）。")
     except (OSError, HTTPException, URLError, ValueError, KeyError, TypeError) as error:
         raise UpdateError(f"读取 GitHub 版本信息失败：{error}") from error
 
