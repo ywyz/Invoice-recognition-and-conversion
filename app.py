@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import sqlite3
 import threading
 import tkinter as tk
 import webbrowser
@@ -56,6 +57,7 @@ class App:
         self.store = PriceStore(self.home / "prices")
         self.by_delivery = {}
         self.active = None
+        self.active_delivery = None
         self.queue = queue.Queue()
         self.busy = False
         root.title(f"食材价格核查  {VERSION}")
@@ -208,7 +210,7 @@ class App:
         self.search = tk.StringVar()
         ttk.Entry(second, textvariable=self.search, width=18).pack(side="left")
         self.search.trace_add("write", lambda *_: self.draw_prices())
-        self.source = tk.StringVar(value="请选择送货日期获取公示，或导入从官网另存的 HTML。")
+        self.source = tk.StringVar(value="选择送货日期并点击“获取官方价格”，即可同步对应公示。")
         self.source_label = ttk.Label(self.price_tab, textvariable=self.source, style="Link.TLabel",
                                       cursor="hand2", wraplength=950)
         self.source_label.pack(anchor="w")
@@ -229,10 +231,11 @@ class App:
         if self.cached.get():
             self.display(self.store.get(date.fromisoformat(self.cached.get())))
 
-    def display(self, bulletin):
+    def display(self, bulletin, delivery=None):
         if bulletin is None:
             return
         self.active = bulletin
+        self.active_delivery = delivery
         self.cached.set(bulletin.date.isoformat())
         self.source.set(f"{bulletin.date} 公示　共 {len(bulletin.listed_rows)} 项　·　查看官方原文")
         self.draw_prices()
@@ -250,7 +253,7 @@ class App:
         previous = self.by_delivery.get(day)
         self.by_delivery[day] = bulletin
         self.refresh_cache()
-        self.display(bulletin)
+        self.display(bulletin, delivery=day)
         if previous != bulletin:
             self.review.price_changed(day)
         self.status.set(f"送货日 {day} 已采用 {bulletin.date} 公示，共 {len(bulletin.listed_rows)} 项。")
@@ -258,9 +261,15 @@ class App:
     def fetch_day(self):
         day = self.delivery_day()
         if day:
-            self.run(f"正在获取 {day} 对应的官方公示…", lambda: self.store.fetch(day),
-                     lambda b: self.assign(day, b),
-                     lambda error: messagebox.showwarning("公示待获取", error + "\n可导入该期官方 HTML 后继续。"))
+            prior = self.price_snapshot()
+            def done(bulletin):
+                self.sync_price_cache(prior)
+                self.assign(day, bulletin)
+            def failed(error):
+                self.sync_price_cache(prior)
+                messagebox.showwarning("公示待获取", error + "\n请稍后再点“获取官方价格”重试。")
+            self.run(f"正在读取 {day} 对应的公示，未缓存时会自动同步…", lambda: self.store.fetch(day),
+                     done, failed)
 
     def open_price_cache(self):
         if self.price_cache_window is None:
@@ -270,11 +279,25 @@ class App:
 
     def price_snapshot(self):
         days = {r.receipt.date for r in self.review.rows if r.receipt.date} | set(self.by_delivery)
-        return {day: self.by_delivery.get(day) or self.store.cached_for_delivery(day) for day in days}
+        snapshot = {}
+        for day in days:
+            current = self.by_delivery.get(day)
+            if current is None:
+                try:
+                    current = self.store.cached_for_delivery(day)
+                except (sqlite3.Error, OSError, ValueError):
+                    current = None
+            snapshot[day] = current
+        return snapshot
 
     def sync_price_cache(self, prior):
         for day, old in prior.items():
-            current = self.store.cached_for_delivery(day)
+            try:
+                current = self.store.cached_for_delivery(day)
+            except (sqlite3.Error, OSError):
+                continue
+            except ValueError:
+                current = None
             if current:
                 self.by_delivery[day] = current
             else:
@@ -282,8 +305,29 @@ class App:
             if current != old:
                 self.review.price_changed(day)
         self.refresh_cache()
-        if self.active:
-            self.display(self.store.get(self.active.date))
+        if self.active_delivery is not None:
+            day = self.active_delivery
+            current = self.by_delivery.get(day)
+            if current is None:
+                self.active = None
+                self.active_delivery = None
+                self.cached.set("")
+                self.source.set(f"送货日 {day} 暂无可用公示，请重新获取或导入。")
+                self.draw_prices()
+            else:
+                self.display(current, delivery=day)
+        elif self.active:
+            try:
+                current = self.store.get(self.active.date)
+            except (sqlite3.Error, OSError):
+                current = self.active
+            if current is None:
+                self.active = None
+                self.cached.set("")
+                self.source.set("已保存的公示已不可用，请重新获取或导入。")
+                self.draw_prices()
+            else:
+                self.display(current)
 
     def import_html(self):
         path = filedialog.askopenfilename(title="导入官方价格文章",

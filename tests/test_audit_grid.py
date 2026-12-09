@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import time
 import tkinter as tk
@@ -8,8 +9,9 @@ from tkinter import ttk
 from unittest.mock import patch
 
 from app import App
+from prices import parse_bulletin
 from receipt import Receipt, ReceiptItem
-from test_prices import MON, TUE, bulletin
+from test_prices import FRI, MON, TUE, bulletin
 
 
 class EditableAuditGridTests(unittest.TestCase):
@@ -33,6 +35,13 @@ class EditableAuditGridTests(unittest.TestCase):
         for task in self.root.tk.splitlist(self.root.tk.call("after", "info")):
             self.root.after_cancel(task)
         self.root.destroy()
+
+    def finish(self):
+        deadline = time.monotonic() + 5
+        while self.app.busy and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.01)
+        self.assertFalse(self.app.busy)
 
     def add(self, name, quantity="2", price="4", amount="8", unit="斤"):
         item = ReceiptItem(name, unit, D(quantity), D(price), D(amount), line_no=1)
@@ -106,8 +115,11 @@ class EditableAuditGridTests(unittest.TestCase):
         self.assertEqual(self.tree.set("0", "market_price"), "10 元/公斤")
         self.assertIn("食堂询价", self.tree.set("0", "source"))
         self.assertEqual(self.tree.set("0", "limit"), "3.15 元/斤")
-        with patch.object(self.app.store, "fetch", side_effect=AssertionError("unexpected network")):
+        with patch.object(self.app.store, "fetch", wraps=self.app.store.fetch) as fetch, \
+             patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected network")):
             self.review.fetch_current_price()
+            self.finish()
+        fetch.assert_called_once_with(TUE)
         self.assertIsNone(self.review.rows[0].retail_quote)
         self.assertEqual(self.tree.set("0", "market_price"), "5.08 元/斤")
 
@@ -154,10 +166,81 @@ class EditableAuditGridTests(unittest.TestCase):
         self.assertEqual(self.tree.set("0", "market_price"), "7.2 元/公斤")
         self.assertIn("大润发优鲜", self.tree.set("0", "source"))
         self.tree.selection_set("1")
-        with patch.object(self.app.store, "fetch", side_effect=AssertionError("unexpected network")):
+        with patch.object(self.app.store, "fetch", wraps=self.app.store.fetch) as fetch, \
+             patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected network")):
             self.review.fetch_current_price()
+            self.finish()
+        fetch.assert_called_once_with(TUE)
         self.assertEqual(self.tree.set("1", "market_price"), "3.52 元/斤")
         self.assertIn("公示", self.tree.set("1", "source"))
         self.grid.begin_edit(1, "market_price")
         self.assertIsNone(self.grid.edit_field)
         self.assertIn("采用当期公示", self.app.status.get())
+
+    def test_single_row_fetch_failure_drops_stale_memory_mapping(self):
+        self.add("小葱")
+        old = parse_bulletin(bulletin(FRI))
+        self.app.by_delivery[TUE] = old
+        self.review.refresh(0)
+        self.root.update()
+        self.assertEqual(self.tree.set("0", "market_price"), "5 元/斤")
+        with patch.object(self.app.store, "fetch", side_effect=ValueError("公示已撤回")) as fetch, \
+             patch.object(self.app.store, "cached_for_delivery", return_value=None), \
+             patch("review.messagebox.showerror") as error:
+            self.review.fetch_current_price()
+            self.finish()
+        fetch.assert_called_once_with(TUE)
+        error.assert_called_once()
+        self.assertNotIn(TUE, self.app.by_delivery)
+        self.assertFalse(self.review.rows[0].confirmed)
+        self.assertIsNone(self.review.rows[0].result)
+        self.assertEqual(self.tree.set("0", "market_price"), "")
+        display, reason = self.review.preview_line(self.review.rows[0])
+        self.assertIn("缺少公示", reason)
+
+    def test_retracted_assigned_bulletin_clears_active_but_archive_view_survives(self):
+        self.add("小葱")
+        path = self.app.home / "sample.html"
+        path.write_bytes(bulletin(FRI))
+        old = self.app.store.import_html(path)
+        self.app.assign(TUE, old)
+        self.review.refresh(0)
+        self.root.update()
+        self.assertEqual(self.app.active, old)
+        self.assertEqual(self.app.active_delivery, TUE)
+        self.assertEqual(self.app.cached.get(), FRI.isoformat())
+        with patch.object(self.app.store, "cached_for_delivery", return_value=None):
+            self.app.sync_price_cache({TUE: old})
+        self.assertIsNone(self.app.active)
+        self.assertIsNone(self.app.active_delivery)
+        self.assertNotIn(TUE, self.app.by_delivery)
+        self.assertEqual(self.app.cached.get(), "")
+        self.assertIn("暂无可用公示", self.app.source.get())
+        self.assertEqual(self.tree.set("0", "market_price"), "")
+
+        # A directly viewed archive article is independent of delivery-day assignments.
+        self.app.cached.set(FRI.isoformat())
+        self.app.view_cached()
+        self.assertEqual(self.app.active, old)
+        self.assertIsNone(self.app.active_delivery)
+        with patch.object(self.app.store, "cached_for_delivery", return_value=None):
+            self.app.sync_price_cache({TUE: old})
+        self.assertEqual(self.app.active, old)
+        self.assertIsNone(self.app.active_delivery)
+        self.assertIn(str(FRI), self.app.source.get())
+
+        corrected = parse_bulletin(bulletin(MON))
+        self.app.assign(TUE, corrected)
+        with patch.object(self.app.store, "cached_for_delivery", return_value=corrected):
+            self.app.sync_price_cache({TUE: old})
+        self.assertEqual(self.app.active, corrected)
+        self.assertEqual(self.app.active_delivery, TUE)
+        self.assertIn(str(MON), self.app.source.get())
+
+    def test_sync_keeps_manual_mapping_when_sqlite_read_temporarily_fails(self):
+        old = parse_bulletin(bulletin(FRI))
+        self.app.by_delivery[TUE] = old
+        with patch.object(self.app.store, "cached_for_delivery",
+                          side_effect=sqlite3.OperationalError("database is locked")):
+            self.app.sync_price_cache({TUE: old})
+        self.assertIs(self.app.by_delivery[TUE], old)

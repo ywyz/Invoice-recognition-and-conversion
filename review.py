@@ -665,16 +665,18 @@ class Review:
         if not days:
             self.app.tabs.select(self.app.price_tab)
             return
+        prior = self.app.price_snapshot()
         def work():
             result, errors = {}, []
             for day in days:
                 try:
                     result[day] = self.app.store.fetch(day)
-                except ValueError as exc:
+                except (ValueError, OSError, sqlite3.Error) as exc:
                     errors.append(f"{day}　{exc}")
             return result, errors
         def done(pair):
             result, errors = pair
+            self.app.sync_price_cache(prior)
             for day, bulletin in result.items():
                 self.app.assign(day, bulletin)
             if errors:
@@ -719,6 +721,7 @@ class Review:
             return (draft.receipt.date, draft.receipt.supplier, draft.rule, item.name, item.spec,
                     item.unit, item.reference, item.reference_unit, draft.retail_quote, draft.official_name)
         original_basis = basis()
+        prior = self.app.price_snapshot()
 
         def apply(bulletin):
             self.app.assign(day, bulletin)
@@ -750,16 +753,22 @@ class Review:
                 self.app.status.set(f"{bulletin.date} 公示已就绪。{reason} 可点击行右侧“核对”选择品种。")
             self.refresh()
 
-        try:
-            cached = self.app.by_delivery.get(day) or self.app.store.cached_for_delivery(day)
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            self.app.status.set(f"无法读取送货日 {day} 的公示缓存：{exc}")
-            return
-        if cached is not None:
-            apply(cached)
-        else:
-            self.app.run(f"正在获取送货日 {day} 的官方市场价…", lambda: self.app.store.fetch(day), apply)
+        def work():
+            try:
+                return self.app.store.fetch(day), None
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                return None, str(exc)
 
+        def done(outcome):
+            bulletin, error = outcome
+            self.app.sync_price_cache(prior)
+            if error is not None:
+                self.app.status.set(error)
+                messagebox.showerror("处理未完成", error, parent=self.app.root)
+                return
+            apply(bulletin)
+
+        self.app.run(f"正在获取送货日 {day} 的官方市场价…", work, done)
     def export(self):
         if not self.rows or not self.grid.commit():
             return

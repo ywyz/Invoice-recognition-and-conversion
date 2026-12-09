@@ -2,29 +2,37 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
+import time
 import zipfile
 from bisect import bisect_right
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from http.client import HTTPException
 from pathlib import Path
+from ssl import SSLCertVerificationError
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
 from urllib.parse import urldefrag, urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from bs4 import BeautifulSoup, Comment
 
 
 CATALOG_URL = "https://fgw.nantong.gov.cn/ntsfgw/zfspjg/zfspjg.html"
+SYNC_ROOT = "https://aliyun.ywyz.tech/invoice-prices/v1/"
 _FOLDER = "/ntsfgw/zfspjg/"
 _TITLE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日南通市区部分市场主副食品价格")
 _MAX_BYTES = 16 * 1024 * 1024
+_MAX_METADATA_BYTES = 64 * 1024
+_TIMEOUT = 12
+_VERIFY_TTL = 24 * 60 * 60
 
 
 class PriceError(ValueError):
@@ -69,14 +77,38 @@ def delivery_range(start, end):
     return (start + timedelta(days=offset) for offset in range((end - start).days + 1))
 
 
-def _cache_date(value):
+def _iso_date(value, invalid, canonical):
+    if not isinstance(value, str):
+        raise PriceError(invalid)
     try:
         day = date.fromisoformat(value)
-    except (TypeError, ValueError):
-        raise PriceError("缓存包中的日期格式无效。") from None
+    except ValueError:
+        raise PriceError(invalid) from None
     if day.isoformat() != value:
-        raise PriceError("缓存包的日期须为 YYYY-MM-DD。")
+        raise PriceError(canonical)
     return day
+
+
+def _cache_date(value):
+    return _iso_date(value, "缓存包中的日期格式无效。", "缓存包的日期须为 YYYY-MM-DD。")
+
+
+def _today():
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+def _utc_epoch():
+    return int(time.time())
+
+
+def _verify_publication(target, published):
+    today = _today()
+    if published > today:
+        raise PriceError("公示日期晚于今天，无法确认。")
+    if published > target:
+        raise PriceError("公示日期晚于目标日期，无法确认。")
+    if published < target and target >= today:
+        raise PriceError("目标日期尚未结束，不能沿用更早的公示。")
 
 
 def _text(tag):
@@ -87,9 +119,11 @@ def _compact(text):
     return re.sub(r"\s+", "", text)
 
 
-def _official_url(value, *, article=False):
+def _official_url(value, *, article=False, secure=False):
     value = urldefrag(value.strip()).url
     parsed = urlsplit(value)
+    if secure and parsed.scheme != "https":
+        raise PriceError("远程供数只接受 HTTPS 的南通市发改委原文网址。")
     if (parsed.scheme not in ("http", "https")
             or parsed.netloc.lower() != "fgw.nantong.gov.cn"
             or not parsed.path.startswith(_FOLDER)
@@ -238,18 +272,36 @@ def _catalog_links(soup, base):
     return links
 
 
+def _content_length(response):
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        length = int(headers.get("Content-Length"))
+    except (TypeError, ValueError):
+        return None
+    return length if length >= 0 else None
+
+
 def _download(url):
     url = _official_url(url)
     try:
         with urlopen(Request(url, headers={"Accept": "text/html"}), timeout=12) as response:
             final_url = _official_url(response.geturl())
+            declared = _content_length(response)
+            if declared is not None and declared > _MAX_BYTES:
+                raise PriceError("价格网页过大，读取已停止。")
             data = response.read(_MAX_BYTES + 1)
+            if declared is not None and len(data) != declared:
+                raise _AccessError("官网响应中途中断（长度与声明不符），未取得完整公示。")
             if len(data) > _MAX_BYTES:
                 raise PriceError("价格网页过大，读取已停止。")
             return final_url, data
     except HTTPError as exc:
         raise _AccessError(f"官网返回 HTTP {exc.code}，未取得公示。") from exc
-    except (TimeoutError, URLError, OSError) as exc:
+    except HTTPException as exc:
+        raise _AccessError("官网响应中途中断，未取得完整公示。") from exc
+    except (TimeoutError, URLError, OSError, EOFError) as exc:
         raise _AccessError("未能连接南通发改委，当前无法确认公示。") from exc
 
 
@@ -264,15 +316,94 @@ def _choose(links, target, previous):
         previous = day
     for day, url in by_day.items():
         if day <= target:
-            today = datetime.now(timezone(timedelta(hours=8))).date()
-            if day < target and target >= today:
-                raise PriceError("目标日期尚未结束，无法确认当天没有发布。")
+            _verify_publication(target, day)
             return day, url
     return None
 
 
-class _BrowserNeeded(Exception):
+class _SyncUnavailable(PriceError):
     pass
+
+
+class _SyncMissing(PriceError):
+    pass
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise PriceError("价格同步服务返回了意外重定向，已停止。")
+
+
+def _is_certificate_error(exc):
+    return isinstance(exc.reason if isinstance(exc, URLError) else exc, SSLCertVerificationError)
+
+
+def _sync_get(url, limit, accept, *, missing=False):
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or parsed.netloc != "aliyun.ywyz.tech"
+            or not parsed.path.startswith("/invoice-prices/v1/") or parsed.query or parsed.fragment):
+        raise PriceError("价格同步地址不在允许的固定服务范围内。")
+    request = Request(url, headers={"Accept": accept})
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=_TIMEOUT) as response:
+            if response.geturl() != url:
+                raise PriceError("价格同步服务返回了意外地址，已停止。")
+            data = response.read(limit + 1)
+    except HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise PriceError("价格同步服务返回了意外重定向，已停止。") from exc
+        if exc.code in (404, 410):
+            if missing:
+                raise _SyncMissing(f"价格同步服务没有目标日期的记录（HTTP {exc.code}）。") from exc
+            raise PriceError(f"价格同步服务缺少已登记的原文（HTTP {exc.code}），已停止。") from exc
+        if exc.code == 429 or 500 <= exc.code < 600:
+            raise _SyncUnavailable(f"价格同步服务返回 HTTP {exc.code}。") from exc
+        raise PriceError(f"价格同步服务返回 HTTP {exc.code}，无法确认。") from exc
+    except HTTPException as exc:
+        raise _SyncUnavailable("价格同步服务响应中断，未取得完整数据。") from exc
+    except (TimeoutError, URLError, OSError, EOFError) as exc:
+        if _is_certificate_error(exc):
+            raise PriceError("价格同步服务的 HTTPS 证书无法验证，已停止。") from exc
+        raise _SyncUnavailable("无法连接价格同步服务或读取超时。") from exc
+    if len(data) > limit:
+        raise PriceError("价格同步服务返回的数据过大，已停止。")
+    return data
+
+
+def _sync_bulletin(target):
+    metadata_url = f"{SYNC_ROOT}days/{target.isoformat()}.json"
+    raw_metadata = _sync_get(metadata_url, _MAX_METADATA_BYTES, "application/json", missing=True)
+    try:
+        metadata = json.loads(raw_metadata)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PriceError("价格同步服务返回的元数据不是有效的 JSON。") from exc
+    if not isinstance(metadata, dict):
+        raise PriceError("价格同步元数据格式无效。")
+    schema = metadata.get("schema")
+    if type(schema) is not int or schema != 1:
+        raise PriceError("价格同步元数据版本不受支持。")
+    if metadata.get("target") != target.isoformat():
+        raise PriceError("价格同步元数据的目标日期与请求不一致。")
+    published = _iso_date(metadata.get("published"), "价格同步元数据的发布日期无效。",
+                          "价格同步元数据的发布日期须为 YYYY-MM-DD。")
+    _verify_publication(target, published)
+    source_url = metadata.get("source_url")
+    if not isinstance(source_url, str):
+        raise PriceError("价格同步元数据缺少官方原文网址。")
+    try:
+        source_url = _official_url(source_url, article=True, secure=True)
+    except PriceError:
+        raise
+    except ValueError as exc:
+        raise PriceError("价格同步元数据的官方原文网址格式无效。") from exc
+    sha256 = metadata.get("sha256")
+    if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise PriceError("价格同步元数据的 SHA-256 格式无效。")
+    article_url = f"{SYNC_ROOT}articles/{sha256}.html"
+    raw = _sync_get(article_url, _MAX_BYTES, "text/html")
+    if hashlib.sha256(raw).hexdigest() != sha256:
+        raise PriceError("下载的官方原文与价格同步元数据的 SHA-256 不一致。")
+    return raw, parse_bulletin(raw, source_url, published)
 
 
 def _http_bulletin(target):
@@ -285,7 +416,7 @@ def _http_bulletin(target):
         soup = _read_html(raw)
         links = _catalog_links(soup, url)
         if not links:
-            raise _BrowserNeeded
+            raise PriceError("官网栏目没有可直接读取的公示链接，无法确认目标日期的公示。")
         choice = _choose(links, target, previous)
         if choice:
             day, link = choice
@@ -295,74 +426,16 @@ def _http_bulletin(target):
         more = soup.find("a", string=lambda s: s and _compact(s) in ("下一页", "下页"))
         href = more.get("href", "") if more else ""
         if not href or href.startswith(("#", "javascript:")):
-            raise _BrowserNeeded
+            raise PriceError("官网栏目无法继续翻阅，未找到目标日期的公示。")
         url = _official_url(urljoin(url, href))
     raise PriceError("栏目分页重复，无法确认目标日期的公示。")
 
 
-def _browser_bulletin(target):
-    """Read the public, rendered index and navigate its own published pagination controls."""
-    try:
-        from playwright.sync_api import Error, sync_playwright
-    except ImportError as exc:
-        raise PriceError("栏目需要本机浏览器翻页，请安装 Playwright 或导入官方 HTML。") from exc
-    try:
-        with sync_playwright() as driver:
-            for channel in ("msedge", "chrome"):
-                try:
-                    browser = driver.chromium.launch(channel=channel)
-                    break
-                except Error:
-                    continue
-            else:
-                raise PriceError("没有可启动的本机 Edge 或 Chrome，请使用 HTML 导入。")
-            page = browser.new_page()
-            page.set_default_timeout(12000)
-            response = page.goto(CATALOG_URL, wait_until="domcontentloaded")
-            if response and not response.ok:
-                raise PriceError(f"本机浏览器访问官网返回 HTTP {response.status}。")
-            page.get_by_role("link", name=_TITLE).first.wait_for()
-            previous = None
-            seen = set()
-            while True:
-                links = _catalog_links(_read_html(page.content()), _official_url(page.url))
-                if not links or tuple(links) in seen:
-                    raise PriceError("未找到连续的栏目分页，无法确认目标日期。")
-                seen.add(tuple(links))
-                choice = _choose(links, target, previous)
-                if choice:
-                    day, link = choice
-                    response = page.goto(link, wait_until="domcontentloaded")
-                    if response and not response.ok:
-                        raise PriceError(f"公示文章返回 HTTP {response.status}。")
-                    page.get_by_text("平均价", exact=True).first.wait_for(state="attached")
-                    data = page.content().encode("utf-8")
-                    return data, parse_bulletin(data, page.url, day)
-                previous = links[-1][0]
-                next_link = page.get_by_text(re.compile(r"^\s*(?:下一页|下页)\s*$"), exact=True).last
-                if not next_link.count() or not next_link.is_enabled():
-                    raise PriceError("已到可读取的栏目末页，没有找到适用公示。")
-                old_article = links[0][1]
-                next_link.click()
-                page.wait_for_function(
-                    "(href) => !Array.from(document.links).some(a => a.pathname === new URL(href).pathname)"
-                    " && Array.from(document.links).some(a => /日南通市区部分市场主副食品价格/.test(a.textContent || a.title))",
-                    arg=old_article)
-    except Error as exc:
-        raise PriceError("本机浏览器未能读取或翻阅官网价格公示，请检查网络或导入官方 HTML。") from exc
-
-
-def _fetch_bulletin(target):
+def _fallback_bulletin(target, sync_error):
     try:
         return _http_bulletin(target)
-    except _BrowserNeeded:
-        return _browser_bulletin(target)
-    except _AccessError as direct_error:
-        # Use the installed browser's ordinary public session and system networking.
-        try:
-            return _browser_bulletin(target)
-        except PriceError as browser_error:
-            raise PriceError(f"{direct_error} {browser_error}") from browser_error
+    except PriceError as direct_error:
+        raise PriceError(f"价格同步服务不可用（{sync_error}）；官网直连也未取得公示（{direct_error}）。") from direct_error
 
 
 class PriceStore:
@@ -378,16 +451,28 @@ class PriceStore:
                 CREATE TABLE IF NOT EXISTS selections (
                     target TEXT PRIMARY KEY, day TEXT NOT NULL REFERENCES bulletins(day)
                 );
+                CREATE TABLE IF NOT EXISTS sync_checks (
+                    target TEXT PRIMARY KEY, checked_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS revocations (
+                    target TEXT PRIMARY KEY, day TEXT NOT NULL
+                );
             """)
 
     def _connect(self):
         return sqlite3.connect(self.database, timeout=15)
 
-    def _save(self, bulletin, raw, *, target=None):
+    def _save(self, bulletin, raw, *, target=None, checked_at=None, clear_revoked=False):
         with closing(self._connect()) as db, db:
             self._save_article(db, bulletin, raw)
             if target is not None and target != bulletin.date:
                 self._record_selection(db, target, bulletin.date)
+            if checked_at is not None:
+                db.execute("INSERT INTO sync_checks(target, checked_at) VALUES (?, ?) "
+                           "ON CONFLICT(target) DO UPDATE SET checked_at=excluded.checked_at",
+                           (target.isoformat(), checked_at))
+            if clear_revoked and target is not None:
+                db.execute("DELETE FROM revocations WHERE target=?", (target.isoformat(),))
         return bulletin
 
     @staticmethod
@@ -400,8 +485,7 @@ class PriceStore:
 
     @staticmethod
     def _record_selection(db, target, chosen):
-        today = datetime.now(timezone(timedelta(hours=8))).date()
-        if chosen >= target or target >= today:
+        if chosen >= target or target >= _today():
             raise PriceError("仅可为已经结束的日期记录向前选用的公示。")
         nearer = db.execute("SELECT MAX(day) FROM bulletins WHERE day > ? AND day <= ?",
                             (chosen.isoformat(), target.isoformat())).fetchone()[0]
@@ -428,21 +512,101 @@ class PriceStore:
     def cached_for_delivery(self, delivery_date):
         target = delivery_date - timedelta(days=1)
         bulletin = self.get(target)
+        if bulletin is None:
+            with closing(self._connect()) as db:
+                chosen = db.execute("SELECT day FROM selections WHERE target=?",
+                                    (target.isoformat(),)).fetchone()
+            bulletin = self.get(date.fromisoformat(chosen[0])) if chosen else None
         if bulletin:
-            return bulletin
+            revoked = self._revoked_day(target)
+            if revoked is not None and bulletin.date <= revoked:
+                return None
+            _verify_publication(target, bulletin.date)
+        return bulletin
+
+    def _checked_at(self, target):
         with closing(self._connect()) as db:
-            chosen = db.execute("SELECT day FROM selections WHERE target=?", (target.isoformat(),)).fetchone()
-        if chosen:
-            return self.get(date.fromisoformat(chosen[0]))
-        return None
+            row = db.execute("SELECT checked_at FROM sync_checks WHERE target=?",
+                             (target.isoformat(),)).fetchone()
+        return row[0] if row else None
+
+    def _revoked_day(self, target):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT day FROM revocations WHERE target=?",
+                             (target.isoformat(),)).fetchone()
+        return date.fromisoformat(row[0]) if row else None
+
+    def _revoke(self, target, old_day):
+        with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM selections WHERE target=?", (target.isoformat(),))
+            db.execute("DELETE FROM sync_checks WHERE target=?", (target.isoformat(),))
+            db.execute("INSERT INTO revocations(target, day) VALUES (?, ?) "
+                       "ON CONFLICT(target) DO UPDATE SET day=MAX(revocations.day, excluded.day)",
+                       (target.isoformat(), old_day.isoformat()))
+
+    def _save_fallback(self, target, result):
+        raw, bulletin = result
+        _verify_publication(target, bulletin.date)
+        revoked = self._revoked_day(target)
+        if revoked is not None and bulletin.date <= revoked and bulletin.date != target:
+            raise PriceError(f"{target} 的旧公示已撤回，官网仍未提供更新的有效公示，请人工核对。")
+        self._save(bulletin, raw, target=target, checked_at=_utc_epoch() if revoked is not None else None,
+                   clear_revoked=revoked is not None)
+        return bulletin
+
+    def _revalidate(self, target, cached):
+        had_check = self._checked_at(target) is not None
+        revoked = self._revoked_day(target)
+        try:
+            raw, bulletin = _sync_bulletin(target)
+        except _SyncMissing as sync_error:
+            if not had_check and revoked is None:
+                return self._save_fallback(target, _fallback_bulletin(target, sync_error))
+            old_day = revoked or date.min
+            if cached is not None and cached.date > old_day:
+                old_day = cached.date
+            if old_day == date.min:
+                old_day = target
+            self._revoke(target, old_day)
+            try:
+                raw, bulletin = _http_bulletin(target)
+            except PriceError as direct_error:
+                raise PriceError(f"价格同步服务已撤回 {target} 的日期记录；官网直连也未取得公示"
+                                 f"（{direct_error}）。") from direct_error
+            if bulletin.date == target or old_day < bulletin.date <= target:
+                self._save(bulletin, raw, target=target, checked_at=_utc_epoch(), clear_revoked=True)
+                return bulletin
+            raise PriceError(f"价格同步服务已撤回 {target} 的日期记录，官网也未找到旧公示之后的新公示，请人工核对。")
+        except _SyncUnavailable as sync_error:
+            if cached is not None:
+                raise
+            return self._save_fallback(target, _fallback_bulletin(target, sync_error))
+        except (HTTPException, TimeoutError, URLError, OSError, EOFError) as exc:
+            if _is_certificate_error(exc):
+                raise PriceError("价格同步服务的 HTTPS 证书无法验证，已停止。") from exc
+            if cached is not None:
+                raise _SyncUnavailable("无法连接价格同步服务或读取超时。") from exc
+            return self._save_fallback(target, _fallback_bulletin(
+                target, _SyncUnavailable("无法连接价格同步服务或读取超时。")))
+        _verify_publication(target, bulletin.date)
+        return self._save(bulletin, raw, target=target, checked_at=_utc_epoch(),
+                          clear_revoked=True)
+
+    def _delivery_bulletin(self, delivery_date):
+        target = delivery_date - timedelta(days=1)
+        cached = self.cached_for_delivery(delivery_date)
+        checked_at = self._checked_at(target)
+        if cached is not None and (checked_at is None or _utc_epoch() - checked_at < _VERIFY_TTL):
+            return cached, True
+        try:
+            return self._revalidate(target, cached), False
+        except _SyncUnavailable:
+            if cached is None:
+                raise
+            return cached, True
 
     def fetch(self, delivery_date):
-        cached = self.cached_for_delivery(delivery_date)
-        if cached:
-            return cached
-        target = delivery_date - timedelta(days=1)
-        raw, bulletin = _fetch_bulletin(target)
-        return self._save(bulletin, raw, target=target)
+        return self._delivery_bulletin(delivery_date)[0]
 
     def prefetch(self, days, progress=None, completed=None):
         results = []
@@ -450,8 +614,7 @@ class PriceStore:
             if progress:
                 progress(day)
             try:
-                cached = self.cached_for_delivery(day)
-                bulletin = cached or self.fetch(day)
+                bulletin, cached = self._delivery_bulletin(day)
                 result = PrefetchResult(day, bulletin.date, "已有缓存" if cached else "已获取")
             except (PriceError, OSError, sqlite3.Error) as exc:
                 result = PrefetchResult(day, None, str(exc))
@@ -521,7 +684,7 @@ class PriceStore:
             else:
                 self._save_article(db, bulletin, raw)
         skipped = 0
-        today = datetime.now(timezone(timedelta(hours=8))).date()
+        today = _today()
         for target_text, chosen_text in selections.items():
             target, chosen = _cache_date(target_text), _cache_date(chosen_text)
             nearest = bisect_right(days, target) - 1

@@ -80,7 +80,7 @@ try {
     }
     if ($Stage -ne 'Package') {
         New-Item -ItemType Directory -Force $build | Out-Null
-        Invoke-Checked $Python @('-c', "import sys, app, win32crypt, onnxruntime, rapidocr_onnxruntime, playwright.sync_api; assert sys.maxsize > 2**32; assert 'DmlExecutionProvider' in onnxruntime.get_available_providers(), 'Install the DirectML runtime before bundling'")
+        Invoke-Checked $Python @('-c', "import sys, app, win32crypt, onnxruntime, rapidocr_onnxruntime; assert sys.maxsize > 2**32; assert 'DmlExecutionProvider' in onnxruntime.get_available_providers(), 'Install the DirectML runtime before bundling'")
         $versionTuple = ($version -replace '\.', ', ') + ', 0'
         $versionFile = Join-Path $build 'windows-version.txt'
         @"
@@ -98,7 +98,7 @@ VSVersionInfo(
     VarFileInfo([VarStruct('Translation', [1033, 1200])])])
 "@ | Set-Content -LiteralPath $versionFile -Encoding ASCII
         $ortPath = (& $Python -c 'import pathlib, onnxruntime; print(pathlib.Path(onnxruntime.__file__).parent)')
-        $arguments = @('-m', 'PyInstaller', '--noconfirm', '--windowed', '--onedir', '--noupx',
+        $arguments = @('-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed', '--onedir', '--noupx',
             '--name', 'InvoiceAudit', '--version-file', $versionFile,
             '--specpath', $build, '--workpath', (Join-Path $build 'pyinstaller'),
             '--distpath', (Join-Path $build 'app'), '--collect-data', 'rapidocr_onnxruntime',
@@ -109,7 +109,7 @@ VSVersionInfo(
         Invoke-Checked $Python $arguments
     }
     $runtimeDir = Join-Path $appDir '_internal'
-    foreach ($file in @('assets\statistics-template.xlsx', 'playwright\driver\node.exe', 'playwright\driver\package\cli.js',
+    foreach ($file in @('assets\statistics-template.xlsx',
             'onnxruntime\capi\DirectML.dll', 'onnxruntime\capi\onnxruntime.dll', 'onnxruntime\capi\onnxruntime_providers_shared.dll',
             'tkinterdnd2\tkdnd\win-x64\pkgIndex.tcl', 'tkinterdnd2\tkdnd\win-x64\libtkdnd2.10.3.dll',
             'win32\win32crypt.pyd')) {

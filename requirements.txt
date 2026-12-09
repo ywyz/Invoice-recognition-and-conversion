@@ -1,5 +1,4 @@
 beautifulsoup4>=4.12,<5
-playwright>=1.50,<2
 rapidocr-onnxruntime==1.4.4; sys_platform != "win32"
 pyclipper>=1.2.0; sys_platform == "win32"
 opencv-python>=4.5.1.48; sys_platform == "win32"

@@ -31,6 +31,7 @@ class DraftExportTests(unittest.TestCase):
         review = Review.__new__(Review)
         app = SimpleNamespace(root=None, by_delivery={day: old}, review=review, store=Mock(),
                               rules=DEFAULT_RULES, refresh_cache=Mock(), active=None,
+                              active_delivery=None,
                               run=lambda _title, work, done: done(work()))
         review.app = app
         review.grid = Mock()

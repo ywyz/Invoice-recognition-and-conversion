@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Nantong food price bulletins every day
+
+[Timer]
+OnCalendar=*-*-* 08,12,16,20:15:00 Asia/Shanghai
+Persistent=true
+Unit=invoice-prices.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Collect Nantong DRC daily food price bulletins
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=invoice-prices
+Group=invoice-prices
+WorkingDirectory=/opt/invoice-prices
+ExecStart=/usr/bin/python3 -B /opt/invoice-prices/price_collector.py --output /var/lib/invoice-prices/v1
+StateDirectory=invoice-prices
+StateDirectoryMode=0755
+UMask=0022
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
