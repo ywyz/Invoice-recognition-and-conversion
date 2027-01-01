@@ -18,6 +18,7 @@ from appearance import apply_theme
 from ledger import DEFAULT_RULES, FRUIT_RULES
 from prices import CATALOG_URL, PriceStore
 from price_cache_ui import PriceCacheWindow
+from price_jobs import PriceJobManager
 from review import Review
 from updater import apply_update, check_update, download_update
 from version import (COPYRIGHT_NOTICE, DISCLAIMER, PUBLISHER, REPOSITORY,
@@ -84,6 +85,8 @@ class App:
         ttk.Label(footer, textvariable=self.status, wraplength=745).pack(side="left", fill="x", expand=True)
         self.build_prices()
         self.review = Review(self, self.audit_tab, table)
+        self.price_jobs = PriceJobManager(self)
+        self.refresh_price_jobs()
         self.build_settings()
         TkinterDnD.require(root)
         outer.drop_target_register(DND_FILES)
@@ -186,7 +189,16 @@ class App:
             self.status.set(str(exc))
             messagebox.showerror("处理未完成", str(exc), parent=self.root)
         finally:
-            self.root.after(100, self.poll)
+            jobs = getattr(self, "price_jobs", None)
+            if jobs is not None and not self.busy:
+                try:
+                    jobs.pump()
+                except tk.TclError:
+                    pass
+            try:
+                self.root.after(100, self.poll)
+            except tk.TclError:
+                pass
 
     def build_prices(self):
         top = ttk.Frame(self.price_tab)
@@ -210,11 +222,30 @@ class App:
         self.search = tk.StringVar()
         ttk.Entry(second, textvariable=self.search, width=18).pack(side="left")
         self.search.trace_add("write", lambda *_: self.draw_prices())
-        self.source = tk.StringVar(value="选择送货日期并点击“获取官方价格”，即可同步对应公示。")
+        self.source = tk.StringVar(value="导入票据后自动按送货日获取公示，也可以手工输入送货日期取价。")
         self.source_label = ttk.Label(self.price_tab, textvariable=self.source, style="Link.TLabel",
                                       cursor="hand2", wraplength=950)
         self.source_label.pack(anchor="w")
         self.source_label.bind("<Button-1>", lambda _: self.active and webbrowser.open(self.active.url))
+        jobs = ttk.Frame(self.price_tab)
+        jobs.pack(fill="x", pady=(8, 0))
+        job_bar = ttk.Frame(jobs)
+        job_bar.pack(fill="x")
+        ttk.Label(job_bar, text="按送货日自动取价　·　点击日期查看下方公示明细").pack(side="left")
+        self.price_job_retry = ttk.Button(job_bar, text="重试失败日期",
+                                          command=self.retry_failed_prices, state="disabled")
+        self.price_job_retry.pack(side="right")
+        self.price_job_cancel = ttk.Button(job_bar, text="取消取价",
+                                           command=self.cancel_price_jobs, state="disabled")
+        self.price_job_cancel.pack(side="right", padx=6)
+        self.price_job_summary = tk.StringVar(value="尚未安排自动取价。")
+        ttk.Label(jobs, textvariable=self.price_job_summary, wraplength=920).pack(anchor="w")
+        self.price_job_table = table(jobs, [("delivery", "送货日", 105), ("target", "目标日", 105),
+                                            ("published", "采用公示日", 105), ("state", "状态", 110),
+                                            ("error", "失败原因", 380)], height=4)
+        self.price_job_table.bind("<ButtonRelease-1>", lambda e: self.view_price_job(
+            self.price_job_table.identify_row(e.y)))
+        self.price_job_table.bind("<Return>", lambda _: self.view_price_job(self.price_job_table.focus()))
         self.prices = table(self.price_tab, [("name", "商品", 200), ("spec", "规格 / 等级", 290),
                                             ("unit", "计量单位", 160), ("price", "公示平均价", 150)])
 
@@ -257,6 +288,84 @@ class App:
         if previous != bulletin:
             self.review.price_changed(day)
         self.status.set(f"送货日 {day} 已采用 {bulletin.date} 公示，共 {len(bulletin.listed_rows)} 项。")
+
+    def retry_failed_prices(self):
+        jobs = getattr(self, "price_jobs", None)
+        if jobs is not None:
+            jobs.retry_failed()
+
+    def cancel_price_jobs(self):
+        jobs = getattr(self, "price_jobs", None)
+        if jobs is not None:
+            jobs.cancel()
+
+    def view_price_job(self, iid):
+        if not iid:
+            return
+        day = date.fromisoformat(iid)
+        job = self.price_jobs.jobs.get(day)
+        if job is None:
+            return
+        self.day.set(iid)
+        bulletin = self.by_delivery.get(day)
+        if bulletin is not None:
+            self.display(bulletin, delivery=day)
+        else:
+            # Never leave the last day's prices visible under a different date.
+            self.active, self.active_delivery = None, day
+            self.cached.set("")
+            self.source.set(f"送货日 {day}　{job.status}　{job.error}")
+            self.draw_prices()
+
+    def refresh_price_jobs(self):
+        jobs = getattr(self, "price_jobs", None)
+        table = getattr(self, "price_job_table", None)
+        if jobs is None or table is None:
+            return
+        try:
+            selected = set(table.selection())
+            records = jobs.records()
+            table.delete(*table.get_children())
+            for job in records:
+                iid = job.delivery.isoformat()
+                values = (iid, job.target.isoformat(),
+                          job.published.isoformat() if job.published else "待获取",
+                          job.status, job.error)
+                table.insert("", "end", iid=iid, values=values)
+            keep = [iid for iid in table.get_children() if iid in selected]
+            if keep:
+                table.selection_set(keep)
+                table.focus(keep[0])
+                table.see(keep[0])
+            elif self.active is None and self.active_delivery is None and self.day.get() == date.today().isoformat():
+                # Show the first available result without overwriting a manually entered date.
+                first = next((j for j in records if j.delivery in self.by_delivery), None)
+                if first:
+                    iid = first.delivery.isoformat()
+                    table.selection_set(iid)
+                    table.focus(iid)
+                    self.view_price_job(iid)
+            self.price_job_retry.configure(
+                state="normal" if any(job.can_retry for job in records) else "disabled")
+            self.price_job_cancel.configure(
+                state="normal" if jobs.busy_pending else "disabled")
+            self.price_job_summary.set(jobs.summary_text())
+        except tk.TclError:
+            pass
+
+    def apply_price_bulletin(self, day, bulletin):
+        """Refresh this delivery only. Keep an unrelated price-page selection intact."""
+        previous = self.by_delivery.get(day)
+        if bulletin is None:
+            self.by_delivery.pop(day, None)
+        else:
+            self.by_delivery[day] = bulletin
+        if previous != bulletin:
+            self.review.price_changed(day)
+        self.refresh_cache()
+        if self.active_delivery == day or (self.active_delivery is None and self.active and
+                                           self.active.date in {b.date for b in (previous, bulletin) if b}):
+            App._refresh_active_price(self)
 
     def fetch_day(self):
         day = self.delivery_day()
@@ -305,6 +414,9 @@ class App:
             if current != old:
                 self.review.price_changed(day)
         self.refresh_cache()
+        App._refresh_active_price(self)
+
+    def _refresh_active_price(self):
         if self.active_delivery is not None:
             day = self.active_delivery
             current = self.by_delivery.get(day)

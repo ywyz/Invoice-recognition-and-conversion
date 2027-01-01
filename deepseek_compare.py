@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+from item_names import match_name
 from ledger import supplier_specific_rule
 from receipt import Receipt, ReceiptItem
 
@@ -17,7 +18,7 @@ HEADERS = {"date": "送货日期", "supplier": "供应商", "group": "分表", "
 FIELDS = {
     "name": "商品名称", "spec": "规格", "unit": "单位", "quantity": "数量",
     "price": "结算单价", "amount": "票面金额", "reference": "折前参考价",
-    "reference_unit": "参考价单位",
+    "reference_unit": "参考价单位", "discount": "票面折扣率",
 }
 
 
@@ -32,6 +33,23 @@ def _row_label(item):
 def _summary(item):
     return "　".join(f"{label} {getattr(item, key)}" for key, label in FIELDS.items()
                      if getattr(item, key) not in ("", None)) or "空白行"
+
+
+def _unit_key(unit):
+    key = unicodedata.normalize("NFKC", unit or "").strip().casefold()
+    return {"公斤": "kg", "千克": "kg", "市斤": "斤", "克": "g"}.get(key, key)
+
+
+def _typo(left, right):
+    if len(left) != len(right) or len(left) < 3 or left[0] != right[0] or left[-1] != right[-1]:
+        return False
+    # Keep grade, preparation and packaging differences for explicit pairing.
+    changes = [(a, b) for a, b in zip(left, right) if a != b]
+    if len(changes) != 1 or any(c.isascii() for c in changes[0]):
+        return False
+    return all((part in left) == (part in right) for part in (
+        "带皮", "去皮", "去骨", "带骨", "前", "后", "鲜", "冷冻", "进口", "国产", "有机"
+    ))
 
 
 def match_items(drafts, ai):
@@ -59,15 +77,43 @@ def match_items(drafts, ai):
         same_numbers = sum(getattr(item, k) is not None and getattr(item, k) == getattr(candidate, k)
                            for k in ("quantity", "price", "amount"))
         left, right = current_names[i], ai_names[j]
-        same_shape = (len(left) == len(right) and len(left) >= 3 and left[0] == right[0] and
-                      left[-1] == right[-1] and sum(a != b for a, b in zip(left, right)) == 1)
-        similar = not left or same_shape
+        similar = not left or _typo(left, right)
         # A partially read name can be repaired only on its matching physical line.
         # Repeated names remain for explicit pairing by the reviewer.
         if empty_placeholder or (similar and same_numbers >= 2 and current_counts[left] == ai_counts[right] == 1
-                                 and (not item.unit or not candidate.unit or item.unit == candidate.unit)):
+                                 and (not item.unit or not candidate.unit or _unit_key(item.unit) == _unit_key(candidate.unit))):
             matches[i] = j
             available.remove(j)
+
+    # New equivalence pairing runs only after the original reliable rules. It
+    # requires unique canonical names plus independent line, numeric and unit
+    # evidence; conflicts stay for the reviewer's manual pairing.
+    current_keys = [match_name(i.name) for i in original]
+    ai_keys = [match_name(i.name) for i in proposed]
+    key_counts, ai_key_counts = Counter(current_keys), Counter(ai_keys)
+    equivalents = {}
+    for i, item in enumerate(original):
+        if i in matches:
+            continue
+        key = current_keys[i]
+        if (not key or key_counts[key] != 1 or ai_key_counts[key] != 1 or not item.line_no
+                or current_lines[item.line_no] != 1 or ai_lines[item.line_no] != 1):
+            continue
+        j = next((j for j in sorted(available) if proposed[j].line_no == item.line_no
+                  and ai_keys[j] == key), None)
+        if j is None:
+            continue
+        candidate = proposed[j]
+        if (item.quantity is None or item.quantity != candidate.quantity or
+                item.amount is None or item.amount != candidate.amount or
+                not _unit_key(item.unit) or _unit_key(item.unit) != _unit_key(candidate.unit)):
+            continue
+        equivalents[i] = j
+    if equivalents:
+        trial = {**matches, **equivalents}
+        ordered = [trial[k] for k in sorted(trial)]
+        if ordered == sorted(ordered):
+            matches = trial
     return matches
 
 
@@ -128,7 +174,10 @@ def apply_differences(drafts, ai: Receipt, choices, matches):
             header_updates.setdefault(key, {})[diff.field] = getattr(ai, diff.field)
         elif diff.kind == "field":
             item = ai.items[diff.ai_index]
-            item_updates.setdefault(diff.local_index, {})[diff.field] = getattr(item, diff.field)
+            updates = item_updates.setdefault(diff.local_index, {})
+            updates[diff.field] = getattr(item, diff.field)
+            if diff.field == "discount":
+                updates["discount_source"] = getattr(item, "discount_source", "") or "AI"
         else:
             additions.add(diff.ai_index)
 
@@ -149,14 +198,16 @@ def apply_differences(drafts, ai: Receipt, choices, matches):
             changes.update(result=None, confirmed=False, official_url="")
             if ("date" in updates or "supplier" in updates or
                     {"name", "spec", "unit", "reference", "reference_unit"}.intersection(fields)):
-                changes.update(official_name="")
+                changes.update(official_name="", official_key=(), notice="")
             item_changed = bool({"name", "spec", "unit"}.intersection(fields))
             if "supplier" in updates or item_changed:
                 changes.update(contract="")
                 if item_changed or not draft.explicit_rule or supplier_specific_rule(draft.rule):
                     changes.update(rule="", explicit_rule=False)
             if "date" in updates or "supplier" in updates or item_changed:
-                changes.update(retail_quote=None)
+                changes.update(retail_quote=None, skip_official=False)
+                if draft.retail_quote or draft.official_name or draft.official_key:
+                    changes.update(notice="AI 复核修改了商品或票据信息，原市场价依据已清除，请重新核对。")
         output.append(replace(draft, **changes))
 
     # Preallocate even unselected rows, so picking one candidate never renumbers another.
@@ -173,6 +224,8 @@ def apply_differences(drafts, ai: Receipt, choices, matches):
         used.add(line_id)
         if j in additions:
             item = replace(candidate, line_no=line_id)
+            if item.discount is not None and not item.discount_source:
+                item = replace(item, discount_source="AI")
             receipt = output[0].receipt
             receipt.items.append(item)
             output.append(type(drafts[0])(receipt, item))

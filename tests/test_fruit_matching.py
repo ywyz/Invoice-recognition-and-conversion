@@ -37,6 +37,13 @@ class PublicFruitTests(unittest.TestCase):
                 self.assertEqual(infer_rule(name, "润思达"), FACE_VALUE_RULE)
                 self.assertEqual(fruit_candidates(name, "", 7.96, self.rows), [])
 
+    def test_longan_alias_is_fresh_fruit_but_not_dried_fruit(self):
+        fresh = PriceRow("桂圆", "新鲜一级", "元/500克", D("8.20"))
+        dried = PriceRow("桂圆干", "一级", "元/500克", D("16.80"))
+        self.assertEqual(infer_rule("龙眼", "福汇经贸"), "福汇水果")
+        self.assertEqual(fruit_candidates("龙眼F", "", None, [fresh, dried]), [fresh])
+        self.assertEqual(infer_rule("龙眼干", "福汇"), FACE_VALUE_RULE)
+
     def test_listed_fruit_preempts_retail_even_with_incomplete_public_data(self):
         fruit = ReceiptItem("红富士苹果", "公斤", D(2), D(14), D(28))
         quote = RetailQuote(D(8), "元/公斤")

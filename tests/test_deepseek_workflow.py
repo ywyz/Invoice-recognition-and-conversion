@@ -59,6 +59,7 @@ class DeepSeekWorkflowTests(unittest.TestCase):
         self.app = App(self.root, self.folder)
         self.app.deepseek_key = "workflow-test-key"
         self.review = self.app.review
+        self.enterContext(patch.object(self.app.store, "fetch", side_effect=OSError("mock offline")))
         self.ask = self.enterContext(patch("tkinter.messagebox.askyesno", return_value=True))
         self.error = self.enterContext(patch("tkinter.messagebox.showerror"))
         self.post = self.enterContext(patch("deepseek_receipt.requests.post"))
@@ -71,7 +72,7 @@ class DeepSeekWorkflowTests(unittest.TestCase):
 
     def photo(self, name, size=4):
         path = self.folder / name
-        Image.new("RGB", (size, size), color="white").save(path)
+        Image.new("RGB", (size, size), color=(len(name), sum(name.encode()) % 256, 255)).save(path)
         return str(path)
 
     def click(self, label, parent=None):

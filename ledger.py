@@ -18,14 +18,20 @@ from openpyxl.comments import Comment
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import PageSetupProperties
 
-from receipt import Receipt, ReceiptItem, number
+from receipt import Receipt, ReceiptItem, discount_text, number
+
+from item_names import match_name
+from product_match import (
+    is_pork_product, is_processed_food, match_product, unit_key as _unit,
+    recommend_rows,
+)
 
 
 FACE_VALUE_RULE = "票面金额100%"
 FRUIT_RULES = {"润思达水果": "0.79", "福汇水果": "0.80"}
 _FRUIT_NAMES = (
     "香蕉", "苹果", "富士", "橘", "橙", "葡萄", "阳光玫瑰", "猕猴桃", "梨", "西瓜", "哈密瓜",
-    "桃", "草莓", "火龙果", "冬枣", "鲜枣", "桔", "柑", "柚", "桂圆", "圣女果", "小番茄", "芒果",
+    "桃", "草莓", "火龙果", "冬枣", "鲜枣", "桔", "柑", "柚", "桂圆", "龙眼", "圣女果", "小番茄", "芒果",
     "蓝莓", "荔枝", "提子", "车厘子", "甜瓜", "山竹", "菠萝", "凤梨", "榴莲", "石榴", "枇杷", "柿子",
 )
 _PROCESSED_FRUIT = re.compile(r"汁|醋|酱|果干|片|罐头|果脯|果冻|果泥|果味|果饮|饮料|冻干|葡萄干|(?:干|粉|味)$")
@@ -80,7 +86,7 @@ def supplier_specific_rule(rule):
 
 def infer_rule(name, supplier):
     n, s = _compact(name), _supplier(supplier)
-    if any(food in n for food in ("面包", "饼干", "蛋糕", "吐司", "糕点")):
+    if is_processed_food(n):
         return FACE_VALUE_RULE
     if any(food in n for food in ("酸奶", "酸牛奶", "牛奶", "鲜奶", "纯奶")):
         if "一鸣" in n and re.fullmatch(r"(?:南通)?日{1,2}源食品有限公司", s):
@@ -89,6 +95,8 @@ def infer_rule(name, supplier):
         return s + kind if s in ("月日源", "天天") else FACE_VALUE_RULE
     if "熟" in n and "鹌鹑蛋" in n:
         return "熟鹌鹑蛋"
+    if is_pork_product(name):
+        return "猪产品"
     for food, key in (
         ("巴沙鱼", "巴沙鱼"),
         ("虾仁", "虾仁"),
@@ -106,11 +114,7 @@ def infer_rule(name, supplier):
         ("腐竹", "豆制品"),
         ("素鸡", "豆制品"),
         ("鸡毛菜", "蔬菜"),
-        ("猪", "猪产品"),
-        ("精肉", "猪产品"),
-        ("碎肉", "猪产品"),
-        ("排骨", "猪产品"),
-        ("仔排", "猪产品"),
+        ("琵琶腿", "禽类"),
         ("鸡", "禽类"),
         ("鸭", "禽类"),
         ("鱼", "水产"),
@@ -191,7 +195,7 @@ def _food(s):
 
 def _fruit_text(text):
     text = unicodedata.normalize("NFKC", str(text or "")).lower()
-    return (text.replace("小番茄", "圣女果").replace("橘", "桔").replace("桔子", "桔")
+    return (text.replace("龙眼", "桂圆").replace("小番茄", "圣女果").replace("橘", "桔").replace("桔子", "桔")
             .replace("橙子", "橙").replace("毫米", "mm").replace("新鲜", "").replace("散装", ""))
 
 
@@ -220,7 +224,7 @@ def fruit_candidates(name, spec, reference, bulletin_rows, *, reference_unit=Non
     A printed reference price can never establish a variety. Keep all varieties
     consistent with the ticket, including those with a unit that needs review.
     """
-    name_terms = tuple(_fruit_terms(name))
+    name_terms = tuple(_fruit_terms(match_name(name)))
     if not name_terms or _PROCESSED_FRUIT.search(_compact(name)):
         return []
     wanted = (*name_terms, *_fruit_terms(spec))
@@ -238,80 +242,16 @@ def fruit_candidates(name, spec, reference, bulletin_rows, *, reference_unit=Non
     return matches
 
 
-def _unit(s):
-    s = _compact(s).replace("元/", "").replace("人民币/", "")
-    if s in ("500克", "500g", "市斤", "斤"):
-        return "斤", Decimal(1)
-    if s in ("千克", "公斤", "kg", "1000克", "1000g"):
-        return "斤", Decimal(2)
-    if s in ("克", "g"):
-        return "斤", Decimal(".002")
-    return s, Decimal(1)
-
-
 def recommend(name, spec, reference, bulletin_rows, unit="斤", *, reference_unit=None):
-    """Return compatible candidates. The reviewer chooses the actual official record."""
-    wanted = _food(name)
-    combined = (wanted + _food(spec)).replace("剥皮", "去皮")
-    reference = number(reference)
-    base_unit, factor = _unit(reference_unit or unit)
-    comparable = reference / factor if reference is not None and reference > 0 else None
-    matches = []
-    for row in bulletin_rows:
-        canonical, grade = _food(row.name), _food(row.spec)
-        description = (canonical + grade).replace("剥皮", "去皮")
-        if canonical == "鲜牛肉" and grade == "腱子肉":
-            description += "牛腱"
-        if canonical == "蒜头" and grade in ("干", "干,新鲜一级"):
-            description += "带皮蒜头"
-        row_unit, row_factor = _unit(row.unit)
-        if row_unit != base_unit or not wanted or not canonical:
-            continue
-        if not (
-            wanted == canonical
-            or (len(canonical) > 1 and canonical in wanted)
-            or (len(wanted) > 1 and wanted in canonical)
-            or (wanted in description and len(wanted) > 1)
-        ):
-            continue
-        qualifiers = (
-            "进口",
-            "国产",
-            "有机",
-            "带皮",
-            "去皮",
-            "草鸡蛋",
-            "洋鸡蛋",
-            "牛腱",
-            "牛腩",
-            "牛里脊",
-            "活",
-            "冷冻",
-        )
-        if any(q in combined and q not in description for q in qualifiers):
-            continue
-        if any(
-            a in combined and b in description
-            for a, b in (
-                ("国产", "进口"),
-                ("去皮", "带皮"),
-                ("带皮", "去皮"),
-                ("洋鸡蛋", "草鸡蛋"),
-                ("鲜", "冷冻"),
-                ("冷冻", "活"),
-            )
-        ):
-            continue
-        price = number(row.price)
-        if price is None or price <= 0:
-            continue
-        price /= row_factor
-        if comparable and abs(price - comparable) <= comparable * Decimal(".05"):
-            order = (0, abs(price - comparable), price)
-        else:
-            order = (1, price, price)
-        matches.append((order, row))
-    return [row for _, row in sorted(matches, key=lambda match: match[0])]
+    """Return candidates safe for the existing list callers.
+
+    A unique weak candidate (or a processed food) returns [] so old callers
+    cannot auto-adopt it; full candidates and their reasons are available from
+    ``match_product``.
+    """
+    return recommend_rows(match_product(
+        name, spec, reference, bulletin_rows, unit, reference_unit=reference_unit,
+    ))
 
 
 @dataclass(frozen=True)
@@ -703,7 +643,7 @@ def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14,
     market_cell = sheet.cell(n, 6)
     market_cell.value = e.market_price
     market_cell.hyperlink = rec.official_url if e.market_price is not None and e.ratio is not None and not e.retail_quote and rec.official_url else None
-    if e.retail_quote:
+    if e.retail_quote and e.market_price is not None:
         market_cell.comment = Comment(e.retail_quote.description(), "食材核价")
     elif _manual_price_note(market_cell):
         market_cell.comment = None
@@ -737,6 +677,10 @@ def _write(sheet, n, rec, identity=None, photos=(), *, metadata_column=14,
         sheet.cell(n, 13).number_format = "#,##0.00"
     _formulas(sheet, n)
     comment = [f"核价规则：{e.rule_key}", f"计价单位：{e.unit}"]
+    if i.discount is not None:
+        comment.append(f"票面折扣率：{discount_text(i.discount)}（{i.discount_source or '票据'}）")
+        if e.ratio is not None:
+            comment.append(f"采用系统系数：{discount_text(e.ratio)}")
     if status:
         comment.append("核对状态：" + status)
     if reason:

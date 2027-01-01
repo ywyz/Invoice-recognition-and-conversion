@@ -109,6 +109,80 @@ class CompareTests(unittest.TestCase):
         blank = Draft(Receipt(source="example.jpg"), ReceiptItem(line_no=1))
         self.assertEqual(match_items([blank], ai), {0: 0})
 
+    def test_equivalent_food_suffix_pairs_with_line_unit_and_number_evidence(self):
+        drafts = fixture(("带皮五花肉", "鸡蛋"))
+        ai = suggestion(drafts, [replace(drafts[0].item, name="带皮五花肉F", reference=Decimal("3.00")),
+                                 replace(drafts[1].item)])
+        matched = match_items(drafts, ai)
+        self.assertEqual(matched, {0: 0, 1: 1})
+        actions = differences(drafts, ai, matched)
+        self.assertFalse(any(row.kind == "new" for row in actions))
+        reference = next(row for row in actions if row.field == "reference")
+        after = apply_differences(drafts, ai, [reference], matched)
+        self.assertEqual([d.item.name for d in after], ["带皮五花肉", "鸡蛋"])
+        self.assertEqual([d.item.line_no for d in after], [1, 2])
+        self.assertEqual(after[0].item.reference, Decimal("3.00"))
+        self.assertIs(after[0].receipt, after[1].receipt)
+        self.assertEqual(drafts[0].item.name, "带皮五花肉")
+        adopted = apply_differences(drafts, ai, actions, matched)
+        self.assertEqual(len(adopted), 2)
+
+    def test_name_unit_hint_never_overrides_ticket_unit_and_fullwidth_f_pairs(self):
+        drafts = fixture(("带皮五花肉",))
+        fullwidth = suggestion(drafts, [replace(drafts[0].item, name="带皮五花肉Ｆ")])
+        self.assertEqual(match_items(drafts, fullwidth), {0: 0})
+        hinted = fixture(("带皮五花肉（KG）",))
+        same_unit = suggestion(hinted, [replace(hinted[0].item, name="带皮五花肉")])
+        self.assertEqual(match_items(hinted, same_unit), {0: 0})
+        unit_conflict = suggestion(hinted, [replace(hinted[0].item, name="带皮五花肉", unit="公斤")])
+        self.assertEqual(match_items(hinted, unit_conflict), {})
+
+    def test_peeled_protected_models_and_packaging_do_not_auto_pair(self):
+        for left, right in (
+            ("带皮五花肉", "去皮五花肉"),
+            ("鲜猪前腿肉", "鲜猪后腿肉"),
+            ("牛奶120g", "牛奶130g"),
+            ("ABF", "AB"),
+            ("带皮五花肉ABF", "带皮五花肉"),
+            ("带皮五花肉120g*10", "带皮五花肉"),
+            ("鲜牛奶1L", "鲜牛奶1"),
+            ("冷冻五花肉", "鲜五花肉"),
+            ("双汇五花肉", "五花肉"),
+        ):
+            with self.subTest(left=left, right=right):
+                drafts = fixture((left,))
+                ai = suggestion(drafts, [replace(drafts[0].item, name=right)])
+                self.assertEqual(match_items(drafts, ai), {})
+
+    def test_duplicate_equivalent_names_and_order_conflicts_stay_manual(self):
+        drafts = fixture(("带皮五花肉F", "带皮五花肉F"))
+        ai = suggestion(drafts, [replace(d.item, name="带皮五花肉") for d in drafts])
+        self.assertEqual(match_items(drafts, ai), {})
+        ordered = fixture(("带皮五花肉", "鸡蛋"))
+        swapped = suggestion(ordered, [replace(ordered[1].item, name="鸡蛋F"),
+                                       replace(ordered[0].item, name="带皮五花肉F")])
+        self.assertEqual(match_items(ordered, swapped), {})
+        anchored = suggestion(ordered, [replace(ordered[1].item, name="鸡蛋"),
+                                        replace(ordered[0].item, name="带皮五花肉F")])
+        self.assertEqual(match_items(ordered, anchored), {1: 0})
+
+    def test_equivalent_names_require_unit_and_numeric_corroboration(self):
+        drafts = fixture(("带皮五花肉",))
+        for change in (
+            {"unit": "公斤"},
+            {"unit": ""},
+            {"quantity": Decimal(4)},
+            {"quantity": None},
+            {"amount": Decimal(8)},
+            {"amount": None},
+            {"line_no": 2},
+        ):
+            with self.subTest(change=change):
+                ai = suggestion(drafts, [replace(drafts[0].item, name="带皮五花肉F", **change)])
+                self.assertEqual(match_items(drafts, ai), {})
+        price_only = suggestion(drafts, [replace(drafts[0].item, name="带皮五花肉F", price=Decimal(9))])
+        self.assertEqual(match_items(drafts, price_only), {0: 0})
+
     def test_actual_tk_modal_skip_and_adopt(self):
         try:
             root = tk.Tk()

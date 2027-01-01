@@ -8,7 +8,7 @@ COLUMNS = (
     ("name", "品名", 112), ("quantity", "数量", 60), ("unit", "单位", 48),
     ("price", "送货单价", 74), ("amount", "票面金额", 78), ("market_price", "市场价", 108),
     ("limit", "核价上限", 100), ("total", "核算金额", 78), ("excess", "超出金额", 78), ("status", "达标", 50),
-    ("state", "核对状态", 170), ("source", "市场价来源", 200), ("rule", "核价规则", 120),
+    ("state", "核对状态", 218), ("source", "市场价来源", 200), ("rule", "核价规则", 120),
     ("date", "送货日期", 105), ("supplier", "供应商", 140), ("group", "分表", 65),
     ("spec", "规格", 110), ("number", "单号", 116), ("reference", "票载参考价", 92),
     ("reference_unit", "参考价单位", 94), ("contract", "约定单价", 86), ("note", "备注", 155),
@@ -29,24 +29,32 @@ def row_values(draft, displayed, reason, bulletin):
     receipt, item, result = draft.receipt, draft.item, displayed.result
     quote = displayed.retail_quote
     market, source, cap = "", "", ""
-    if quote:
-        market = f"{decimal_text(quote.price)} {quote.unit}"
-        source = f"{quote.source}（手工）"
-    elif result.market_price is not None:
-        market = f"{decimal_text(result.market_price)} 元/{result.unit}"
-        if displayed.official_url:
-            published = getattr(bulletin, "date", None)
-            origin = f"{published} 公示" if published else "发改委公示"
-            source = f"{origin} · {displayed.official_name}"
-    elif displayed.official_name:
-        source = f"发改委公示 · {displayed.official_name}"
-    elif draft.retail_quote and draft.retail_quote.applies_to("fruit") and reason:
-        source = f"备用报价 {decimal_text(draft.retail_quote.price)} {draft.retail_quote.unit}（尚未采用）"
+    if result.market_price is not None:
+        if quote:
+            market = f"{decimal_text(quote.price)} {quote.unit}"
+            source = f"{quote.source}（手工）"
+        else:
+            market = f"{decimal_text(result.market_price)} 元/{result.unit}"
+            if displayed.official_url:
+                published = getattr(bulletin, "date", None)
+                origin = f"{published} 公示" if published else "发改委公示"
+                source = f"{origin} · {displayed.official_name}"
+            elif displayed.official_name:
+                source = f"发改委公示 · {displayed.official_name}"
+    if not market:
+        if quote:
+            source = f"{quote.source}（手工报价，未采用）"
+        elif draft.retail_quote and draft.retail_quote.applies_to("fruit") and reason:
+            source = f"备用报价 {decimal_text(draft.retail_quote.price)} {draft.retail_quote.unit}（尚未采用）"
+        elif displayed.official_name:
+            source = f"发改委公示 · {displayed.official_name}（未采用）"
     if result.limit is not None:
         cap = f"{decimal_text(result.limit)} 元/{result.unit}"
     state = "已核对" if displayed.confirmed else "自动试算"
     if reason:
         state = ("已核对票面 · " if displayed.confirmed else "待核 · ") + reason
+        if not displayed.confirmed and reason.startswith("票面 ") and "请复核" in reason:
+            state = reason.split("请复核", 1)[0] + "请复核"
     return (
         item.name, decimal_text(item.quantity), item.unit, decimal_text(item.price),
         decimal_text(item.amount), market, cap, decimal_text(result.total), decimal_text(result.excess), result.status, state,

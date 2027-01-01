@@ -59,6 +59,33 @@ class DeepSeekReceiptTests(unittest.TestCase):
             local.side_effect = OSError("本地重读不可用")
             self.assertEqual(self.call().date, old)
 
+    def test_dining_group_evidence_ignores_school_and_signature(self):
+        self.enterContext(patch("deepseek_receipt.recognize", return_value=Receipt()))
+        for proof, group, expected in (("幼儿园", "学生", ""), ("教师签字", "教职工", ""),
+                                       ("教师", "学生", ""), ("教工", "教职工", "教职工"),
+                                       ("幼儿", "学生", "学生"), (None, "学生", "")):
+            with self.subTest(proof=proof):
+                self.data.update(group=group, group_evidence=proof)
+                self.assertEqual(self.call().group, expected)
+
+    def test_local_group_requires_same_ticket_and_every_quantity_and_amount(self):
+        from dataclasses import replace
+        original = self.call()
+        local = replace(original, group="教职工")
+        self.data.update(group=None, group_evidence=None)
+        with patch("deepseek_receipt.recognize", return_value=local) as ocr:
+            recovered = self.call()
+            self.assertEqual(recovered.group, "教职工")
+            self.assertTrue(any("本机抬头" in w for w in recovered.warnings))
+            for other in (replace(local, number="OTHER"), replace(local, date=date(2026, 1, 3)),
+                          replace(local, items=[]),
+                          replace(local, items=[replace(local.items[0], quantity=Decimal(1))]),
+                          replace(local, items=[replace(local.items[0], amount=Decimal(1))])):
+                ocr.return_value = other
+                self.assertEqual(self.call().group, "")
+            ocr.side_effect = OSError("offline OCR unavailable")
+            self.assertEqual(self.call().group, "")
+
     def test_request_and_decimal_fields(self):
         self.data["items"][0].update(name="＊青*椒＊", spec="3*2袋")
         result = self.call()
